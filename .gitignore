@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+*.exp
+*.lib
+*.obj
+*.pdb
+*.bcp
+*.bcp.part
+*.safetensors
+*.gguf
+hf_release/

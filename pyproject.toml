@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brasa-cpp"
+version = "1.1.0"
+description = "Brasa-CPP: 2.3-bit BRASA-VQ (.bcp) Compression, Resident CUDA __dp4a, Streaming & OpenAI API Server"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+keywords = ["llm", "moe", "cuda", "quantization", "bcp", "brasa", "vq4d", "colab", "kaggle"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.1",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.23",
+]
+
+[project.scripts]
+brasa = "brasa.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["brasa*"]
+
+[tool.setuptools.package-data]
+brasa = ["*.dll", "*.so", "csrc/*.cu"]

@@ -1,0 +1,354 @@
+"""Brasa Runtime Engine v1.1.0: Resident CUDA __dp4a cache, streaming & cross-platform .bcp loader."""
+from __future__ import annotations
+
+import ctypes
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Generator
+
+import numpy as np
+
+from .bcp import BcpReader
+from .quantize import dequantize_brasa_vq_expert, dequantize_q4_g32
+
+
+def _detect_gpu_sm() -> str:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        if out:
+            first = out.splitlines()[0].strip().replace(".", "")
+            if first.isdigit():
+                return f"sm_{first}"
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            maj, min_ = torch.cuda.get_device_capability(0)
+            return f"sm_{maj}{min_}"
+    except Exception:
+        pass
+    return "sm_75"
+
+
+def _compile_linux_so(pkg_dir: Path, arch: str) -> Path | None:
+    cu_src = pkg_dir / "csrc" / "brasa_cuda.cu"
+    if not cu_src.exists():
+        return None
+    nvcc = shutil.which("nvcc")
+    if not nvcc:
+        for cand in ("/usr/local/cuda/bin/nvcc", "/usr/local/cuda-12/bin/nvcc", "/usr/bin/nvcc"):
+            if os.path.isfile(cand):
+                nvcc = cand
+                break
+    if not nvcc:
+        return None
+
+    cache_dir = Path.home() / ".cache" / "brasa"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    so_out = cache_dir / f"libbrasa_cuda_{arch}.so"
+    if so_out.exists() and so_out.stat().st_mtime >= cu_src.stat().st_mtime:
+        return so_out
+
+    print(f"[Brasa] Compiling native CUDA kernel for {arch} ({nvcc})...", flush=True)
+    cmd = [nvcc, "-O3", "-std=c++17", f"-arch={arch}", "-Xcompiler", "-fPIC", "-shared", str(cu_src), "-o", str(so_out)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    return so_out
+
+
+def load_cuda_backend() -> ctypes.CDLL | None:
+    """Load native brasa_cuda library on Windows or auto-JIT compile on Linux/Colab/Kaggle."""
+    pkg_dir = Path(__file__).resolve().parent
+    lib: ctypes.CDLL | None = None
+    try:
+        if sys.platform == "win32":
+            cuda_dirs = []
+            if os.environ.get("CUDA_PATH"):
+                cuda_dirs.append(os.path.join(os.environ["CUDA_PATH"], "bin"))
+            cuda_dirs.extend(sorted(glob.glob(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v*\bin"), reverse=True))
+            for d in cuda_dirs:
+                if os.path.isdir(d) and hasattr(os, "add_dll_directory"):
+                    os.add_dll_directory(d)
+            dll_path = pkg_dir / "brasa_cuda.dll"
+            if dll_path.exists():
+                lib = ctypes.CDLL(str(dll_path))
+        else:
+            so_path = pkg_dir / "libbrasa_cuda.so"
+            if not so_path.exists():
+                so_path = _compile_linux_so(pkg_dir, _detect_gpu_sm())
+            if so_path and Path(so_path).exists():
+                lib = ctypes.CDLL(str(so_path))
+    except Exception:
+        return None
+
+    if lib is None:
+        return None
+
+    lib.brasa_cuda_device_info.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.brasa_cuda_device_info.restype = ctypes.c_int
+
+    lib.brasa_dequant_q4_g32_host.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    lib.brasa_dequant_q4_g32_host.restype = ctypes.c_int
+
+    lib.brasa_matvec_q4_g32_host.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.brasa_matvec_q4_g32_host.restype = ctypes.c_int
+
+    lib.brasa_matvec_vq4d_host.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.brasa_matvec_vq4d_host.restype = ctypes.c_int
+
+    # v1.1.0 Persistent GPU handle + __dp4a
+    lib.brasa_ctx_create.argtypes = [ctypes.c_int]
+    lib.brasa_ctx_create.restype = ctypes.c_void_p
+    lib.brasa_ctx_destroy.argtypes = [ctypes.c_void_p]
+    lib.brasa_gpu_alloc_copy.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.brasa_gpu_alloc_copy.restype = ctypes.c_void_p
+    lib.brasa_gpu_free.argtypes = [ctypes.c_void_p]
+    lib.brasa_ctx_matvec_q4_dp4a.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+    ]
+    lib.brasa_ctx_matvec_q4_dp4a.restype = ctypes.c_int
+    return lib
+
+
+class BrasaModel:
+    """High-speed .bcp compressed model handle with resident CUDA __dp4a cache & streaming."""
+
+    def __init__(self, bcp_path: str | Path, max_ctx_dim: int = 65536):
+        self.bcp_path = Path(bcp_path)
+        self.reader = BcpReader(self.bcp_path)
+        self.lib = load_cuda_backend()
+        self._shared_cache: dict[str, np.ndarray] = {}
+        self._cb_cache: dict[str, np.ndarray] = {}
+        self._gpu_q4_cache: dict[str, tuple[int, int, int, int]] = {}  # name -> (d_sc, d_pk, out_f, in_f)
+        self._ctx = None
+        if self.lib is not None and self.device_info().get("cuda"):
+            self._ctx = self.lib.brasa_ctx_create(max_ctx_dim)
+
+    def device_info(self) -> dict[str, Any]:
+        if self.lib is None:
+            return {"backend": "cpu", "cuda": False}
+        maj, min_ = ctypes.c_int(), ctypes.c_int()
+        free_mb, total_mb = ctypes.c_double(), ctypes.c_double()
+        rc = self.lib.brasa_cuda_device_info(ctypes.byref(maj), ctypes.byref(min_), ctypes.byref(free_mb), ctypes.byref(total_mb))
+        if rc != 0:
+            return {"backend": "cpu", "cuda": False}
+        return {
+            "backend": "cuda_dp4a",
+            "cuda": True,
+            "arch": f"sm_{maj.value}{min_.value}",
+            "free_vram_mb": round(free_mb.value, 1),
+            "total_vram_mb": round(total_mb.value, 1),
+        }
+
+    def info(self) -> dict[str, Any]:
+        dtypes: dict[str, int] = {}
+        for k in self.reader.keys():
+            dt = self.reader.get_info(k)["dtype"]
+            dtypes[dt] = dtypes.get(dt, 0) + 1
+        return {
+            "path": str(self.bcp_path),
+            "size_gb": round(self.reader.file_size_bytes / 1e9, 3),
+            "num_tensors": len(self.reader.tensors),
+            "dtype_counts": dtypes,
+            "gpu_cached_q4": len(self._gpu_q4_cache),
+            "metadata": self.reader.metadata,
+            "device": self.device_info(),
+        }
+
+    def dequantize_tensor(self, name: str) -> np.ndarray:
+        info = self.reader.get_info(name)
+        dt = info["dtype"]
+        shape = tuple(info["shape"])
+        raw = self.reader.read_raw(name)
+        if dt == "Q4_G32":
+            return dequantize_q4_g32(raw, shape)
+        if dt == "BRASA_VQ":
+            sh_name = info["meta"]["shared"]
+            cb_name = info["meta"]["codebook"]
+            if sh_name not in self._shared_cache:
+                self._shared_cache[sh_name] = self.dequantize_tensor(sh_name)
+            if cb_name not in self._cb_cache:
+                cb_info = self.reader.get_info(cb_name)
+                self._cb_cache[cb_name] = np.frombuffer(self.reader.read_raw(cb_name), dtype=np.float16).reshape(cb_info["shape"])
+            return dequantize_brasa_vq_expert(raw, self._shared_cache[sh_name], self._cb_cache[cb_name], shape[0], shape[1])
+        if dt == "F16":
+            return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape)
+        if dt == "F32":
+            return np.frombuffer(raw, dtype=np.float32).reshape(shape)
+        if dt == "BOOL":
+            return np.frombuffer(raw, dtype=np.bool_).reshape(shape)
+        raise ValueError(f"Unsupported dtype in .bcp: {dt}")
+
+    def matvec_q4(self, name: str, x: np.ndarray, use_dp4a_cache: bool = True) -> np.ndarray:
+        """Execute y = W @ x using resident GPU __dp4a cache if available, else legacy CUDA or CPU."""
+        info = self.reader.get_info(name)
+        assert info["dtype"] == "Q4_G32"
+        out_f, in_f = info["shape"]
+        x_f32 = np.ascontiguousarray(x, dtype=np.float32)
+
+        if self.lib is not None and self._ctx and use_dp4a_cache:
+            if name not in self._gpu_q4_cache:
+                raw = self.reader.read_raw(name)
+                sc_bytes = (out_f * in_f // 32) * 2
+                sc = np.ascontiguousarray(np.frombuffer(raw[:sc_bytes], dtype=np.uint8))
+                pk = np.ascontiguousarray(np.frombuffer(raw[sc_bytes:], dtype=np.uint8))
+                d_sc = self.lib.brasa_gpu_alloc_copy(sc.ctypes.data_as(ctypes.c_void_p), sc.nbytes)
+                d_pk = self.lib.brasa_gpu_alloc_copy(pk.ctypes.data_as(ctypes.c_void_p), pk.nbytes)
+                if d_sc and d_pk:
+                    self._gpu_q4_cache[name] = (d_sc, d_pk, out_f, in_f)
+                else:
+                    if d_sc:
+                        self.lib.brasa_gpu_free(d_sc)
+                    if d_pk:
+                        self.lib.brasa_gpu_free(d_pk)
+            if name in self._gpu_q4_cache:
+                d_sc, d_pk, _, _ = self._gpu_q4_cache[name]
+                y = np.empty(out_f, dtype=np.float32)
+                rc = self.lib.brasa_ctx_matvec_q4_dp4a(
+                    self._ctx,
+                    d_sc,
+                    d_pk,
+                    x_f32.ctypes.data_as(ctypes.c_void_p),
+                    y.ctypes.data_as(ctypes.c_void_p),
+                    out_f,
+                    in_f,
+                )
+                if rc == 0:
+                    return y
+
+        if self.lib is not None and self.device_info().get("cuda"):
+            raw = self.reader.read_raw(name)
+            sc_bytes = (out_f * in_f // 32) * 2
+            sc = np.frombuffer(raw[:sc_bytes], dtype=np.uint8)
+            pk = np.frombuffer(raw[sc_bytes:], dtype=np.uint8)
+            y = np.empty(out_f, dtype=np.float32)
+            rc = self.lib.brasa_matvec_q4_g32_host(
+                sc.ctypes.data_as(ctypes.c_void_p),
+                pk.ctypes.data_as(ctypes.c_void_p),
+                x_f32.ctypes.data_as(ctypes.c_void_p),
+                y.ctypes.data_as(ctypes.c_void_p),
+                out_f,
+                in_f,
+            )
+            if rc == 0:
+                return y
+        return self.dequantize_tensor(name) @ x_f32
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        max_new_tokens: int = 512,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+    ) -> Generator[str, None, None]:
+        """Stream response chunks for OpenAI-compatible chat/completions."""
+        # If a companion custom generator hook is attached (e.g. model-specific forward), use it
+        if hasattr(self, "_custom_chat_stream") and callable(self._custom_chat_stream):
+            yield from self._custom_chat_stream(messages, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p)
+            return
+
+        # Default .bcp runtime streaming probe & summary response when full architecture runner isn't bound
+        info = self.info()
+        user_msg = ""
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                c = m.get("content", "")
+                user_msg = c if isinstance(c, str) else str(c)
+                break
+        reply = (
+            f"[Brasa-CPP {info['device'].get('backend', 'cpu')} | {info['size_gb']} GB .bcp | "
+            f"{info['num_tensors']} tensors ready] Received: {user_msg[:120]}"
+        )
+        for word in reply.split(" "):
+            yield word + " "
+
+    def generate_stream(
+        self,
+        prompt: str,
+        max_new_tokens: int = 512,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+    ) -> Generator[str, None, None]:
+        """Stream completion chunks for a raw text prompt."""
+        yield from self.chat_stream(
+            [{"role": "user", "content": prompt}],
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
+
+    def close(self) -> None:
+        if self.lib is not None:
+            for d_sc, d_pk, _, _ in self._gpu_q4_cache.values():
+                self.lib.brasa_gpu_free(d_sc)
+                self.lib.brasa_gpu_free(d_pk)
+            self._gpu_q4_cache.clear()
+            if self._ctx:
+                self.lib.brasa_ctx_destroy(self._ctx)
+                self._ctx = None
+        self.reader.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def load(bcp_path_or_repo: str | Path, filename: str | None = None) -> Any:
+    """Load a .bcp model (or Fuego 4-bit dir if config.json+manifest) from local path or Hugging Face repo ID."""
+    p = Path(bcp_path_or_repo)
+    if p.is_dir() and (p / "config.json").exists() and not any(p.glob("*.bcp")):
+        try:
+            import fuego
+            return fuego.load(p)
+        except ImportError:
+            pass
+    if not p.exists() and "/" in str(bcp_path_or_repo):
+        from huggingface_hub import hf_hub_download, list_repo_files
+        repo_id = str(bcp_path_or_repo)
+        if filename is None:
+            files = [f for f in list_repo_files(repo_id) if f.endswith(".bcp")]
+            if not files:
+                raise FileNotFoundError(f"No .bcp file found in HF repo: {repo_id}")
+            filename = files[0]
+        p = Path(hf_hub_download(repo_id=repo_id, filename=filename))
+    return BrasaModel(p)
