@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from .bcp import BcpWriter
+from .bcp import BcpWriter, ShardedBcpWriter
 
 
 def _build_hadamard_64() -> np.ndarray:
@@ -328,3 +328,73 @@ def compress_model(
         "raw_tensors": n_raw_tensors,
         "elapsed_s": round(elapsed, 1),
     }
+
+
+def stream_convert_and_push(
+    src_repo: str,
+    dst_repo: str,
+    out_dir: str | Path = "./bcp_out",
+    max_shard_gb: float = 2.0,
+    push_and_delete: bool = True,
+) -> dict[str, Any]:
+    """Stream 1 safetensors shard at a time -> max 2 GB .bcp shards -> upload & delete locally (< 6 GB peak disk)."""
+    import gc
+    import os
+    import shutil
+    from safetensors import safe_open
+    from huggingface_hub import HfApi, hf_hub_download
+
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+    out_p = Path(out_dir)
+    work_dir = out_p / "_tmp_src"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    api = HfApi()
+    if push_and_delete:
+        api.create_repo(dst_repo, repo_type="model", exist_ok=True)
+
+    cfg = json.loads(Path(hf_hub_download(src_repo, "config.json", local_dir=str(work_dir))).read_text(encoding="utf-8"))
+    idx_file = hf_hub_download(src_repo, "model.safetensors.index.json", local_dir=str(work_dir))
+    wmap = json.loads(Path(idx_file).read_text(encoding="utf-8"))["weight_map"]
+    shards = sorted(set(wmap.values()))
+
+    uploaded: list[str] = []
+    total_bcp_bytes = 0
+
+    def _on_ready(shard_path: Path) -> None:
+        nonlocal total_bcp_bytes
+        total_bcp_bytes += shard_path.stat().st_size
+        if push_and_delete:
+            print(f"[Brasa] Uploading {shard_path.name} ({shard_path.stat().st_size / 1e9:.2f} GB) -> {dst_repo}...", flush=True)
+            api.upload_file(
+                path_or_fileobj=str(shard_path),
+                path_in_repo=shard_path.name,
+                repo_id=dst_repo,
+                commit_message=f"Add {shard_path.name}",
+            )
+            uploaded.append(shard_path.name)
+            shard_path.unlink(missing_ok=True)
+
+    max_bytes = int(max_shard_gb * 1024 * 1024 * 1024)
+    meta = {"source_model": src_repo, "quant_scheme": "Q4_G32-sharded-bcp", "max_shard_gb": max_shard_gb}
+    with ShardedBcpWriter(out_p, prefix="model", max_shard_bytes=max_bytes, metadata=meta, config=cfg, on_shard_ready=_on_ready) as writer:
+        for i, shard_name in enumerate(shards, 1):
+            print(f"[Brasa] [{i}/{len(shards)}] {shard_name}...", flush=True)
+            sp = Path(hf_hub_download(src_repo, shard_name, local_dir=str(work_dir)))
+            with safe_open(str(sp), framework="pt", device="cpu") as st:
+                for k in st.keys():
+                    t = st.get_tensor(k)
+                    shape = tuple(t.shape)
+                    if t.ndim == 2 and t.shape[1] % 32 == 0 and t.numel() >= 4096 and t.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                        writer.add_tensor(k, "Q4_G32", shape, quantize_q4_g32(t.float().numpy()))
+                    elif t.dtype == torch.bfloat16:
+                        writer.add_tensor(k, "F16", shape, t.half().numpy().tobytes())
+                    elif t.dtype == torch.bool:
+                        writer.add_tensor(k, "BOOL", shape, t.numpy().tobytes())
+                    else:
+                        writer.add_tensor(k, "F16" if t.dtype == torch.float16 else "F32", shape, t.numpy().tobytes())
+            sp.unlink(missing_ok=True)
+            shutil.rmtree(work_dir / ".cache", ignore_errors=True)
+            gc.collect()
+
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return {"dst_repo": dst_repo, "shards": uploaded, "total_bcp_gb": round(total_bcp_bytes / 1e9, 2)}

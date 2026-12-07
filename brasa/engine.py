@@ -335,21 +335,26 @@ class BrasaModel:
 
 
 def load(bcp_path_or_repo: str | Path, filename: str | None = None) -> Any:
-    """Load a .bcp model (or Fuego 4-bit dir if config.json+manifest) from local path or Hugging Face repo ID."""
+    """Load a .bcp model (single or 2GB-sharded .bcp.index.json) from local path or Hugging Face repo ID."""
     p = Path(bcp_path_or_repo)
-    if p.is_dir() and (p / "config.json").exists() and not any(p.glob("*.bcp")):
+    if p.is_dir() and (p / "config.json").exists() and not any(p.glob("*.bcp")) and not any(p.glob("*.bcp.index.json")):
         try:
             import fuego
             return fuego.load(p)
         except ImportError:
             pass
     if not p.exists() and "/" in str(bcp_path_or_repo):
-        from huggingface_hub import hf_hub_download, list_repo_files
+        from huggingface_hub import hf_hub_download, list_repo_files, snapshot_download
         repo_id = str(bcp_path_or_repo)
-        if filename is None:
-            files = [f for f in list_repo_files(repo_id) if f.endswith(".bcp")]
-            if not files:
-                raise FileNotFoundError(f"No .bcp file found in HF repo: {repo_id}")
-            filename = files[0]
-        p = Path(hf_hub_download(repo_id=repo_id, filename=filename))
+        files = list_repo_files(repo_id)
+        idx_files = [f for f in files if f.endswith(".bcp.index.json")]
+        if idx_files and filename is None:
+            p = Path(snapshot_download(repo_id=repo_id, allow_patterns=["*.bcp", "*.bcp.index.json"]))
+        else:
+            if filename is None:
+                bcp_files = [f for f in files if f.endswith(".bcp")]
+                if not bcp_files:
+                    raise FileNotFoundError(f"No .bcp file found in HF repo: {repo_id}")
+                filename = bcp_files[0]
+            p = Path(hf_hub_download(repo_id=repo_id, filename=filename))
     return BrasaModel(p)

@@ -132,13 +132,145 @@ class BcpWriter:
             self.finalize()
 
 
+class ShardedBcpWriter:
+    """Writes tensors across multiple .bcp shards, each capped at `max_shard_bytes` (default 2 GB)."""
+
+    def __init__(
+        self,
+        out_dir: str | Path,
+        prefix: str = "model",
+        max_shard_bytes: int = 2 * 1024 * 1024 * 1024,
+        metadata: dict[str, Any] | None = None,
+        config: dict[str, Any] | None = None,
+        on_shard_ready: Any = None,
+    ):
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.prefix = prefix
+        self.max_shard_bytes = int(max_shard_bytes)
+        self.metadata = metadata or {}
+        self.config = config or {}
+        self.on_shard_ready = on_shard_ready
+
+        self._shard_idx = 0
+        self._writer: BcpWriter | None = None
+        self.shard_files: list[str] = []
+        self.weight_map: dict[str, str] = {}
+        self.tensor_meta: dict[str, dict[str, Any]] = {}
+        self._finalized = False
+        self._open_next_shard()
+
+    def _open_next_shard(self) -> None:
+        self._shard_idx += 1
+        fname = f"{self.prefix}-{self._shard_idx:05d}.bcp"
+        self._cur_name = fname
+        self._cur_path = self.out_dir / fname
+        self._writer = BcpWriter(self._cur_path, metadata=self.metadata, config=self.config)
+
+    def _close_current_shard(self) -> None:
+        if self._writer is None:
+            return
+        p = self._writer.finalize()
+        self.shard_files.append(p.name)
+        if self.on_shard_ready is not None:
+            self.on_shard_ready(p)
+        self._writer = None
+
+    def add_tensor(
+        self,
+        name: str,
+        dtype: str,
+        shape: tuple[int, ...] | list[int],
+        payload: bytes,
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        assert self._writer is not None
+        # Roll over before exceeding max_shard_bytes (unless current shard has 0 tensors)
+        if self._writer.tensors and (self._writer._offset + len(payload) + ALIGN) > self.max_shard_bytes:
+            self._close_current_shard()
+            self._open_next_shard()
+        self._writer.add_tensor(name, dtype, shape, payload, meta=meta)
+        self.weight_map[name] = self._cur_name
+        self.tensor_meta[name] = {"dtype": dtype, "shape": list(shape), "shard": self._cur_name, "meta": meta or {}}
+
+    def finalize(self) -> Path:
+        if self._finalized:
+            return self.out_dir / f"{self.prefix}.bcp.index.json"
+        if self._writer is not None and self._writer.tensors:
+            self._close_current_shard()
+        elif self._writer is not None:
+            self._writer._out_f.close()
+            if self._cur_path.exists():
+                self._cur_path.unlink()
+            self._writer = None
+
+        index_path = self.out_dir / f"{self.prefix}.bcp.index.json"
+        index_obj = {
+            "format": "bcp-sharded",
+            "version": BCP_VERSION,
+            "max_shard_bytes": self.max_shard_bytes,
+            "shards": self.shard_files,
+            "metadata": self.metadata,
+            "config": self.config,
+            "weight_map": self.weight_map,
+        }
+        index_path.write_text(json.dumps(index_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+        if self.on_shard_ready is not None:
+            self.on_shard_ready(index_path)
+        self._finalized = True
+        return index_path
+
+    def __enter__(self) -> "ShardedBcpWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None:
+            if self._writer is not None and not self._writer._out_f.closed:
+                self._writer._out_f.close()
+        elif not self._finalized:
+            self.finalize()
+
+
 class BcpReader:
-    """Zero-copy random-access reader for .bcp files."""
+    """Zero-copy random-access reader for single .bcp files OR sharded *.bcp.index.json packages."""
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        if self.path.is_dir():
+            idxs = sorted(self.path.glob("*.bcp.index.json"))
+            if idxs:
+                self.path = idxs[0]
+            else:
+                bcps = sorted(self.path.glob("*.bcp"))
+                if not bcps:
+                    raise FileNotFoundError(f"No .bcp or .bcp.index.json found in {self.path}")
+                self.path = bcps[0]
         if not self.path.exists():
             raise FileNotFoundError(f".bcp file not found: {self.path}")
+
+        self._shard_readers: dict[str, BcpReader] = {}
+        self._f = None
+
+        if self.path.name.endswith(".bcp.index.json"):
+            idx = json.loads(self.path.read_text(encoding="utf-8"))
+            self.is_sharded = True
+            self.base_dir = self.path.parent
+            self.header = idx
+            self.metadata = idx.get("metadata", {})
+            self.config = idx.get("config", {})
+            self.weight_map: dict[str, str] = idx.get("weight_map", {})
+            self.tensors: dict[str, dict[str, Any]] = {}
+            self.file_size_bytes = 0
+            for shard_name in idx.get("shards", []):
+                sp = self.base_dir / shard_name
+                sr = BcpReader(sp)
+                self._shard_readers[shard_name] = sr
+                self.file_size_bytes += sr.file_size_bytes
+                for tname, tinfo in sr.tensors.items():
+                    self.tensors[tname] = tinfo
+            return
+
+        self.is_sharded = False
         self._f = open(self.path, "rb")
         magic = self._f.read(len(BCP_MAGIC))
         if magic != BCP_MAGIC:
@@ -148,7 +280,7 @@ class BcpReader:
         self.header: dict[str, Any] = json.loads(self._f.read(hdr_len).decode("utf-8"))
         self.metadata: dict[str, Any] = self.header.get("metadata", {})
         self.config: dict[str, Any] = self.header.get("config", {})
-        self.tensors: dict[str, dict[str, Any]] = {t["name"]: t for t in self.header.get("tensors", [])}
+        self.tensors = {t["name"]: t for t in self.header.get("tensors", [])}
         self.file_size_bytes: int = os.path.getsize(self.path)
 
     def keys(self) -> list[str]:
@@ -158,13 +290,19 @@ class BcpReader:
         return self.tensors[name]
 
     def read_raw(self, name: str) -> bytes:
+        if self.is_sharded:
+            shard_name = self.weight_map[name]
+            return self._shard_readers[shard_name].read_raw(name)
         info = self.tensors[name]
+        assert self._f is not None
         self._f.seek(info["offset"])
         return self._f.read(info["nbytes"])
 
     def close(self) -> None:
         if getattr(self, "_f", None) and not self._f.closed:
             self._f.close()
+        for sr in getattr(self, "_shard_readers", {}).values():
+            sr.close()
 
     def __enter__(self) -> "BcpReader":
         return self
