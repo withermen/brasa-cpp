@@ -36,17 +36,20 @@ ALIGN = 64
 
 
 class BcpWriter:
-    """Streaming writer for .bcp compressed model packages."""
+    """Streaming writer for .bcp compressed model packages (zero-copy in-place header)."""
+
+    HEADER_RESERVE = 4 * 1024 * 1024  # 4 MB reserved at start -> no 2x disk copy on finalize()
 
     def __init__(self, path: str | Path, metadata: dict[str, Any] | None = None, config: dict[str, Any] | None = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.tmp_data_path = self.path.with_suffix(".bcp.part")
-        self._data_f = open(self.tmp_data_path, "wb")
-        self._offset = 0
+        self._out_f = open(self.path, "wb")
+        self._out_f.write(b"\x00" * self.HEADER_RESERVE)
+        self._offset = self.HEADER_RESERVE
         self.metadata = metadata or {}
         self.config = config or {}
         self.tensors: list[dict[str, Any]] = []
+        self._finalized = False
 
     def add_tensor(
         self,
@@ -58,9 +61,9 @@ class BcpWriter:
     ) -> None:
         pad = (ALIGN - (self._offset % ALIGN)) % ALIGN
         if pad:
-            self._data_f.write(b"\x00" * pad)
+            self._out_f.write(b"\x00" * pad)
             self._offset += pad
-        self._data_f.write(payload)
+        self._out_f.write(payload)
         self.tensors.append(
             {
                 "name": name,
@@ -74,7 +77,8 @@ class BcpWriter:
         self._offset += len(payload)
 
     def finalize(self) -> Path:
-        self._data_f.close()
+        if self._finalized:
+            return self.path
         header = {
             "format": "bcp",
             "version": BCP_VERSION,
@@ -83,51 +87,38 @@ class BcpWriter:
             "tensors": self.tensors,
         }
         hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        # Pad header so data starts on a 64-byte boundary
-        raw_prefix = len(BCP_MAGIC) + 8 + len(hdr_bytes)
-        hdr_pad = (ALIGN - (raw_prefix % ALIGN)) % ALIGN
-        data_base = raw_prefix + hdr_pad
+        needed = len(BCP_MAGIC) + 8 + len(hdr_bytes)
+        if needed <= self.HEADER_RESERVE:
+            self._out_f.seek(0)
+            self._out_f.write(BCP_MAGIC)
+            self._out_f.write(struct.pack("<Q", len(hdr_bytes)))
+            self._out_f.write(hdr_bytes)
+            self._out_f.close()
+            self._finalized = True
+            return self.path
 
+        # Fallback only if metadata header exceeds 4 MB
+        self._out_f.close()
+        shift = ALIGN - (needed % ALIGN) if (needed % ALIGN) else 0
+        new_base = needed + shift
+        delta = new_base - self.HEADER_RESERVE
         for t in self.tensors:
-            t["offset"] += data_base
-
-        header["tensors"] = self.tensors
+            t["offset"] += delta
         hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        raw_prefix = len(BCP_MAGIC) + 8 + len(hdr_bytes)
-        # Recompute pad if offset digits changed header length
-        new_pad = (ALIGN - (raw_prefix % ALIGN)) % ALIGN
-        if raw_prefix + new_pad != data_base:
-            # Adjust data_base once more cleanly
-            delta = (raw_prefix + new_pad) - data_base
-            data_base += delta
-            for t in self.tensors:
-                t["offset"] += delta
-            hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            raw_prefix = len(BCP_MAGIC) + 8 + len(hdr_bytes)
-            new_pad = data_base - raw_prefix
-            while new_pad < 0:
-                data_base += ALIGN
-                for t in self.tensors:
-                    t["offset"] += ALIGN
-                hdr_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                raw_prefix = len(BCP_MAGIC) + 8 + len(hdr_bytes)
-                new_pad = data_base - raw_prefix
-
-        with open(self.path, "wb") as out:
-            out.write(BCP_MAGIC)
-            out.write(struct.pack("<Q", len(hdr_bytes)))
-            out.write(hdr_bytes)
-            if new_pad > 0:
-                out.write(b"\x00" * new_pad)
-            with open(self.tmp_data_path, "rb") as src:
-                while True:
-                    chunk = src.read(8 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-
-        if self.tmp_data_path.exists():
-            self.tmp_data_path.unlink()
+        tmp = self.path.with_suffix(".bcp.tmp")
+        with open(tmp, "wb") as dst, open(self.path, "rb") as src:
+            dst.write(BCP_MAGIC)
+            dst.write(struct.pack("<Q", len(hdr_bytes)))
+            dst.write(hdr_bytes)
+            dst.write(b"\x00" * (new_base - len(BCP_MAGIC) - 8 - len(hdr_bytes)))
+            src.seek(self.HEADER_RESERVE)
+            while True:
+                chunk = src.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        tmp.replace(self.path)
+        self._finalized = True
         return self.path
 
     def __enter__(self) -> "BcpWriter":
@@ -135,11 +126,9 @@ class BcpWriter:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if exc_type is not None:
-            if not self._data_f.closed:
-                self._data_f.close()
-            if self.tmp_data_path.exists():
-                self.tmp_data_path.unlink()
-        elif not self._data_f.closed:
+            if not self._out_f.closed:
+                self._out_f.close()
+        elif not self._finalized:
             self.finalize()
 
 
