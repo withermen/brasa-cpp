@@ -6,5 +6,5 @@ from .engine import BrasaModel, load
 from .quantize import compress_model
 from .server import create_server, serve
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __all__ = ["BrasaModel", "BcpReader", "BcpWriter", "compress_model", "create_server", "load", "serve", "__version__"]

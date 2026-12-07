@@ -159,6 +159,7 @@ class BrasaModel:
         self._cb_cache: dict[str, np.ndarray] = {}
         self._gpu_q4_cache: dict[str, tuple[int, int, int, int]] = {}  # name -> (d_sc, d_pk, out_f, in_f)
         self._ctx = None
+        self._runner = None
         if self.lib is not None and self.device_info().get("cuda"):
             self._ctx = self.lib.brasa_ctx_create(max_ctx_dim)
 
@@ -272,33 +273,32 @@ class BrasaModel:
                 return y
         return self.dequantize_tensor(name) @ x_f32
 
+    def _ensure_runner(self) -> Any:
+        if self._runner is None:
+            keys = self.reader.keys()
+            if any(k.startswith("text_model.transformer.h.") for k in keys) and any(k.endswith(".tau_alpha") for k in keys):
+                from .models.moondream3 import Moondream3Runner
+                self._runner = Moondream3Runner(self)
+        return self._runner
+
     def chat_stream(
         self,
         messages: list[dict[str, Any]],
         max_new_tokens: int = 512,
-        temperature: float = 0.7,
+        temperature: float = 0.2,
         top_p: float = 0.9,
     ) -> Generator[str, None, None]:
-        """Stream response chunks for OpenAI-compatible chat/completions."""
-        # If a companion custom generator hook is attached (e.g. model-specific forward), use it
+        """Stream real generated tokens from the .bcp model."""
         if hasattr(self, "_custom_chat_stream") and callable(self._custom_chat_stream):
             yield from self._custom_chat_stream(messages, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p)
             return
 
-        # Default .bcp runtime streaming probe & summary response when full architecture runner isn't bound
-        info = self.info()
-        user_msg = ""
-        for m in reversed(messages):
-            if m.get("role") == "user":
-                c = m.get("content", "")
-                user_msg = c if isinstance(c, str) else str(c)
-                break
-        reply = (
-            f"[Brasa-CPP {info['device'].get('backend', 'cpu')} | {info['size_gb']} GB .bcp | "
-            f"{info['num_tensors']} tensors ready] Received: {user_msg[:120]}"
-        )
-        for word in reply.split(" "):
-            yield word + " "
+        runner = self._ensure_runner()
+        if runner is not None:
+            yield from runner.chat_stream(messages, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p)
+            return
+
+        raise NotImplementedError("No inference runner registered for this .bcp model architecture.")
 
     def generate_stream(
         self,
@@ -316,6 +316,7 @@ class BrasaModel:
         )
 
     def close(self) -> None:
+        self._runner = None
         if self.lib is not None:
             for d_sc, d_pk, _, _ in self._gpu_q4_cache.values():
                 self.lib.brasa_gpu_free(d_sc)
