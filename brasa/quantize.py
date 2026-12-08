@@ -175,6 +175,56 @@ def dequantize_brasa_vq_expert(
     return w_shared_f32 + w_res
 
 
+def _compress_3d_moe_bank(
+    writer: Any,
+    k: str,
+    w3d: torch.Tensor,
+    outlier_frac: float,
+    mode: str = "brasa_vq",
+) -> int:
+    """Compress a 3D [E, out_f, in_f] MoE expert bank into BRASA-VQ (2.31 bpw) or Q4_G32."""
+    E, out_f, in_f = w3d.shape
+    if mode == "q4" or in_f % 64 != 0:
+        for e_idx in range(E):
+            writer.add_tensor(f"{k}.e{e_idx}", "Q4_G32", [out_f, in_f], quantize_q4_g32(w3d[e_idx].cpu().numpy()))
+        return E
+
+    w_shared = w3d.mean(dim=0)
+    w_shared_q4 = quantize_q4_g32(w_shared.cpu().numpy())
+    w_shared_dq = torch.from_numpy(dequantize_q4_g32(w_shared_q4, (out_f, in_f))).to(w3d.device)
+    writer.add_tensor(f"{k}.shared", "Q4_G32", [out_f, in_f], w_shared_q4)
+
+    res_all = w3d - w_shared_dq.unsqueeze(0)
+    sample = fwht64_rows_torch(res_all[: min(8, E)])
+    if out_f % 64 == 0:
+        sample = fwht64_rows_torch(sample.transpose(1, 2)).transpose(1, 2)
+    codebook = train_vq4d_codebook(sample)
+    writer.add_tensor(
+        f"{k}.codebook",
+        "F16",
+        [256, 4],
+        codebook.cpu().numpy().astype(np.float16).tobytes(),
+    )
+
+    for e_idx in range(E):
+        payload = quantize_brasa_vq_expert(res_all[e_idx], codebook, outlier_frac=outlier_frac)
+        writer.add_tensor(
+            f"{k}.e{e_idx}",
+            "BRASA_VQ",
+            [out_f, in_f],
+            payload,
+            meta={"shared": f"{k}.shared", "codebook": f"{k}.codebook"},
+        )
+    return E
+
+
+def _is_moe_3d_key(k: str) -> bool:
+    return (
+        k.endswith(".mlp.experts.weight")
+        or k.endswith(".mlp.output_experts.weight")
+        or k.endswith(".mlp.experts.gate_up_proj")
+        or k.endswith(".mlp.experts.down_proj")
+    )
 def _load_fp8_or_bf16_tensor(st: Any, key: str, device: torch.device) -> torch.Tensor:
     t = st.get_tensor(key)
     if t.dtype == torch.float8_e4m3fn:
@@ -336,8 +386,11 @@ def stream_convert_and_push(
     out_dir: str | Path = "./bcp_out",
     max_shard_gb: float = 2.0,
     push_and_delete: bool = True,
+    mode: str = "brasa_vq",
+    outlier_frac: float = 0.0025,
+    use_gpu: bool = True,
 ) -> dict[str, Any]:
-    """Stream 1 safetensors shard at a time -> max 2 GB .bcp shards -> upload & delete locally (< 6 GB peak disk)."""
+    """Stream 1 safetensors shard at a time -> BRASA-VQ 2.31-bit + Q4_G32 max-2GB .bcp shards -> upload & delete (< 6 GB peak disk)."""
     import gc
     import os
     import shutil
@@ -345,6 +398,7 @@ def stream_convert_and_push(
     from huggingface_hub import HfApi, hf_hub_download
 
     os.environ["HF_HUB_DISABLE_XET"] = "1"
+    device = torch.device("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu")
     out_p = Path(out_dir)
     work_dir = out_p / "_tmp_src"
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -375,15 +429,22 @@ def stream_convert_and_push(
             shard_path.unlink(missing_ok=True)
 
     max_bytes = int(max_shard_gb * 1024 * 1024 * 1024)
-    meta = {"source_model": src_repo, "quant_scheme": "Q4_G32-sharded-bcp", "max_shard_gb": max_shard_gb}
+    scheme_name = "BRASA-VQ-2.31bit + Q4_G32" if mode == "brasa_vq" else "Q4_G32-sharded-bcp"
+    meta = {"source_model": src_repo, "quant_scheme": scheme_name, "max_shard_gb": max_shard_gb}
     with ShardedBcpWriter(out_p, prefix="model", max_shard_bytes=max_bytes, metadata=meta, config=cfg, on_shard_ready=_on_ready) as writer:
         for i, shard_name in enumerate(shards, 1):
             print(f"[Brasa] [{i}/{len(shards)}] {shard_name}...", flush=True)
             sp = Path(hf_hub_download(src_repo, shard_name, local_dir=str(work_dir)))
             with safe_open(str(sp), framework="pt", device="cpu") as st:
                 for k in st.keys():
+                    sl = st.get_slice(k)
+                    shape = tuple(sl.get_shape())
+                    if len(shape) == 3 and (_is_moe_3d_key(k) or shape[0] >= 16):
+                        w3d = _load_fp8_or_bf16_tensor(st, k, device)
+                        _compress_3d_moe_bank(writer, k, w3d, outlier_frac=outlier_frac, mode=mode)
+                        del w3d
+                        continue
                     t = st.get_tensor(k)
-                    shape = tuple(t.shape)
                     if t.ndim == 2 and t.shape[1] % 32 == 0 and t.numel() >= 4096 and t.dtype in (torch.bfloat16, torch.float16, torch.float32):
                         writer.add_tensor(k, "Q4_G32", shape, quantize_q4_g32(t.float().numpy()))
                     elif t.dtype == torch.bfloat16:
@@ -394,6 +455,8 @@ def stream_convert_and_push(
                         writer.add_tensor(k, "F16" if t.dtype == torch.float16 else "F32", shape, t.numpy().tobytes())
             sp.unlink(missing_ok=True)
             shutil.rmtree(work_dir / ".cache", ignore_errors=True)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             gc.collect()
 
     shutil.rmtree(work_dir, ignore_errors=True)
