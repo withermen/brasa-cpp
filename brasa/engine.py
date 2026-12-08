@@ -334,8 +334,12 @@ class BrasaModel:
             pass
 
 
-def load(bcp_path_or_repo: str | Path, filename: str | None = None) -> Any:
-    """Load a .bcp model (single or 2GB-sharded .bcp.index.json) from local path or Hugging Face repo ID."""
+def load(bcp_path_or_repo: str | Path, filename: str | None = None, include_ngram: bool = False, include_mtp: bool = False) -> Any:
+    """Load a .bcp model from a local path or Hugging Face repo ID.
+
+    For repos split into groups, only the core `model` group is downloaded by default;
+    pass include_ngram / include_mtp to also fetch the optional n-gram tables / MTP head.
+    """
     p = Path(bcp_path_or_repo)
     if p.is_dir() and (p / "config.json").exists() and not any(p.glob("*.bcp")) and not any(p.glob("*.bcp.index.json")):
         try:
@@ -349,7 +353,15 @@ def load(bcp_path_or_repo: str | Path, filename: str | None = None) -> Any:
         files = list_repo_files(repo_id)
         idx_files = [f for f in files if f.endswith(".bcp.index.json")]
         if idx_files and filename is None:
-            p = Path(snapshot_download(repo_id=repo_id, allow_patterns=["*.bcp", "*.bcp.index.json"]))
+            if "model.bcp.index.json" in idx_files:
+                patterns = ["model-*.bcp", "model.bcp.index.json"]
+                if include_ngram:
+                    patterns += ["ngram-*.bcp", "ngram.bcp.index.json"]
+                if include_mtp:
+                    patterns += ["mtp-*.bcp", "mtp.bcp.index.json"]
+            else:
+                patterns = ["*.bcp", "*.bcp.index.json"]
+            p = Path(snapshot_download(repo_id=repo_id, allow_patterns=patterns))
         else:
             if filename is None:
                 bcp_files = [f for f in files if f.endswith(".bcp")]

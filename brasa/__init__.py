@@ -3,10 +3,10 @@ from __future__ import annotations
 
 from .bcp import BcpReader, BcpWriter, ShardedBcpWriter
 from .engine import BrasaModel, load
-from .quantize import compress_model, stream_convert_and_push
+from .quantize import compress_model, split_bcp_repo, stream_convert_and_push, tensor_group
 from .server import create_server, serve
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"
 __all__ = [
     "BrasaModel",
     "BcpReader",
@@ -14,6 +14,8 @@ __all__ = [
     "ShardedBcpWriter",
     "compress_model",
     "stream_convert_and_push",
+    "split_bcp_repo",
+    "tensor_group",
     "create_server",
     "load",
     "serve",

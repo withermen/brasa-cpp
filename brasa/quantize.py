@@ -380,6 +380,52 @@ def compress_model(
     }
 
 
+def tensor_group(name: str) -> str:
+    """Route a tensor to a package group: 'model' (core), 'ngram' (PLE / n-gram lookup tables) or 'mtp'."""
+    if ".ple." in name or "ngram_embedding" in name:
+        return "ngram"
+    if name.startswith("mtp."):
+        return "mtp"
+    return "model"
+
+
+class GroupedShardedWriter:
+    """Writes core / ngram / mtp tensors into separate 2 GB-sharded .bcp packages (lazy: empty groups are never created)."""
+
+    def __init__(self, out_dir: str | Path, max_shard_bytes: int, metadata: dict[str, Any], config: dict[str, Any],
+                 on_shard_ready: Any = None, split_groups: bool = True):
+        self.out_dir = Path(out_dir)
+        self.max_shard_bytes = max_shard_bytes
+        self.metadata = metadata
+        self.config = config
+        self.on_shard_ready = on_shard_ready
+        self.split_groups = split_groups
+        self.writers: dict[str, ShardedBcpWriter] = {}
+
+    def add_tensor(self, name: str, dtype: str, shape: Any, payload: bytes, meta: dict[str, Any] | None = None) -> None:
+        g = tensor_group(name) if self.split_groups else "model"
+        if g not in self.writers:
+            self.writers[g] = ShardedBcpWriter(
+                self.out_dir, prefix=g, max_shard_bytes=self.max_shard_bytes,
+                metadata={**self.metadata, "group": g}, config=self.config, on_shard_ready=self.on_shard_ready,
+            )
+        self.writers[g].add_tensor(name, dtype, shape, payload, meta=meta)
+
+    def finalize(self) -> None:
+        for w in self.writers.values():
+            w.finalize()
+
+    def __enter__(self) -> "GroupedShardedWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None:
+            for w in self.writers.values():
+                w.__exit__(exc_type, exc, tb)
+        else:
+            self.finalize()
+
+
 def stream_convert_and_push(
     src_repo: str,
     dst_repo: str,
@@ -389,6 +435,7 @@ def stream_convert_and_push(
     mode: str = "brasa_vq",
     outlier_frac: float = 0.0025,
     use_gpu: bool = True,
+    split_groups: bool = True,
 ) -> dict[str, Any]:
     """Stream 1 safetensors shard at a time -> BRASA-VQ 2.31-bit + Q4_G32 max-2GB .bcp shards -> upload & delete (< 6 GB peak disk)."""
     import gc
@@ -412,11 +459,12 @@ def stream_convert_and_push(
     shards = sorted(set(wmap.values()))
 
     uploaded: list[str] = []
-    total_bcp_bytes = 0
+    group_bytes: dict[str, int] = {}
 
     def _on_ready(shard_path: Path) -> None:
-        nonlocal total_bcp_bytes
-        total_bcp_bytes += shard_path.stat().st_size
+        if shard_path.name.endswith(".bcp"):
+            g = shard_path.name.split("-")[0]
+            group_bytes[g] = group_bytes.get(g, 0) + shard_path.stat().st_size
         if push_and_delete:
             print(f"[Brasa] Uploading {shard_path.name} ({shard_path.stat().st_size / 1e9:.2f} GB) -> {dst_repo}...", flush=True)
             api.upload_file(
@@ -431,7 +479,7 @@ def stream_convert_and_push(
     max_bytes = int(max_shard_gb * 1024 * 1024 * 1024)
     scheme_name = "BRASA-VQ-2.31bit + Q4_G32" if mode == "brasa_vq" else "Q4_G32-sharded-bcp"
     meta = {"source_model": src_repo, "quant_scheme": scheme_name, "max_shard_gb": max_shard_gb}
-    with ShardedBcpWriter(out_p, prefix="model", max_shard_bytes=max_bytes, metadata=meta, config=cfg, on_shard_ready=_on_ready) as writer:
+    with GroupedShardedWriter(out_p, max_bytes, meta, cfg, on_shard_ready=_on_ready, split_groups=split_groups) as writer:
         for i, shard_name in enumerate(shards, 1):
             print(f"[Brasa] [{i}/{len(shards)}] {shard_name}...", flush=True)
             sp = Path(hf_hub_download(src_repo, shard_name, local_dir=str(work_dir)))
@@ -460,4 +508,76 @@ def stream_convert_and_push(
             gc.collect()
 
     shutil.rmtree(work_dir, ignore_errors=True)
-    return {"dst_repo": dst_repo, "shards": uploaded, "total_bcp_gb": round(total_bcp_bytes / 1e9, 2)}
+    groups_gb = {g: round(b / 1e9, 2) for g, b in group_bytes.items()}
+    return {"dst_repo": dst_repo, "shards": uploaded, "groups_gb": groups_gb, "total_bcp_gb": round(sum(group_bytes.values()) / 1e9, 2)}
+
+
+def split_bcp_repo(
+    src: str | Path,
+    dst_repo: str | None = None,
+    out_dir: str | Path = "./bcp_split",
+    max_shard_gb: float = 2.0,
+    push: bool = True,
+) -> dict[str, Any]:
+    """Regroup an already converted .bcp repo/dir (single 'model' group) into core / ngram / mtp groups.
+
+    No recompression: raw tensor payloads are copied byte-for-byte, one source shard at a time.
+    `src` is a local dir or HF repo id. When pushing, `dst_repo` must differ from the source repo.
+    """
+    import shutil
+    from huggingface_hub import HfApi, hf_hub_download
+    from .bcp import BcpReader
+
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    src_p = Path(str(src))
+    api = HfApi()
+    if push:
+        if not dst_repo:
+            raise ValueError("dst_repo is required when push=True")
+        if str(dst_repo) == str(src):
+            raise ValueError("dst_repo must differ from the source repo (old shards are still being read).")
+        api.create_repo(dst_repo, repo_type="model", exist_ok=True)
+
+    cache_dir = out_p / "_src"
+    if src_p.is_dir():
+        idx_path = src_p / "model.bcp.index.json"
+        fetch = lambda name: src_p / name
+        remote = False
+    else:
+        import os
+        os.environ["HF_HUB_DISABLE_XET"] = "1"
+        idx_path = Path(hf_hub_download(str(src), "model.bcp.index.json", local_dir=str(cache_dir)))
+        fetch = lambda name: Path(hf_hub_download(str(src), name, local_dir=str(cache_dir)))
+        remote = True
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    shards = idx["shards"]
+
+    uploaded: list[str] = []
+    group_bytes: dict[str, int] = {}
+
+    def _on_ready(p: Path) -> None:
+        if p.name.endswith(".bcp"):
+            g = p.name.split("-")[0]
+            group_bytes[g] = group_bytes.get(g, 0) + p.stat().st_size
+        if push:
+            print(f"[Brasa] Uploading {p.name} ({p.stat().st_size / 1e9:.2f} GB) -> {dst_repo}...", flush=True)
+            api.upload_file(path_or_fileobj=str(p), path_in_repo=p.name, repo_id=dst_repo, commit_message=f"Add {p.name}")
+            uploaded.append(p.name)
+            p.unlink(missing_ok=True)
+
+    max_bytes = int(max_shard_gb * 1024 * 1024 * 1024)
+    with GroupedShardedWriter(out_p, max_bytes, dict(idx.get("metadata", {})), idx.get("config", {}), on_shard_ready=_on_ready) as writer:
+        for i, shard_name in enumerate(shards, 1):
+            print(f"[Brasa] [{i}/{len(shards)}] regrouping {shard_name}...", flush=True)
+            sp = fetch(shard_name)
+            with BcpReader(sp) as rd:
+                for name in rd.keys():
+                    info = rd.get_info(name)
+                    writer.add_tensor(name, info["dtype"], info["shape"], rd.read_raw(name), meta=info.get("meta"))
+            if remote:
+                Path(sp).unlink(missing_ok=True)
+                shutil.rmtree(cache_dir / ".cache", ignore_errors=True)
+
+    shutil.rmtree(cache_dir, ignore_errors=True)
+    return {"dst_repo": dst_repo, "shards": uploaded, "groups_gb": {g: round(b / 1e9, 2) for g, b in group_bytes.items()}}

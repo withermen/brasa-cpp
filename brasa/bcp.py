@@ -205,6 +205,10 @@ class ShardedBcpWriter:
             self._writer = None
 
         index_path = self.out_dir / f"{self.prefix}.bcp.index.json"
+        if not self.weight_map:
+            # Empty group (e.g. a model without MTP): write no index and upload nothing
+            self._finalized = True
+            return index_path
         index_obj = {
             "format": "bcp-sharded",
             "version": BCP_VERSION,
@@ -238,7 +242,10 @@ class BcpReader:
         self.path = Path(path)
         if self.path.is_dir():
             idxs = sorted(self.path.glob("*.bcp.index.json"))
-            if idxs:
+            core_idx = self.path / "model.bcp.index.json"
+            if core_idx.exists():
+                self.path = core_idx
+            elif idxs:
                 self.path = idxs[0]
             else:
                 bcps = sorted(self.path.glob("*.bcp"))
