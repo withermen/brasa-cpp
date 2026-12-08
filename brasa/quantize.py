@@ -439,7 +439,7 @@ def stream_convert_and_push(
                 for k in st.keys():
                     sl = st.get_slice(k)
                     shape = tuple(sl.get_shape())
-                    if len(shape) == 3 and (_is_moe_3d_key(k) or shape[0] >= 16):
+                    if len(shape) == 3 and _is_moe_3d_key(k):
                         w3d = _load_fp8_or_bf16_tensor(st, k, device)
                         _compress_3d_moe_bank(writer, k, w3d, outlier_frac=outlier_frac, mode=mode)
                         del w3d
