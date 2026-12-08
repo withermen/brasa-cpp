@@ -89,8 +89,8 @@ class Moondream3Runner:
         self._shared_gpu: dict[str, torch.Tensor] = {}
         self._cb_gpu: dict[str, torch.Tensor] = {}
         self._h64_gpu = None
-        self.task_bonus: float = 20.0
-        self.warmup_tokens: int = 2
+        self.task_bonus: float = 1.5
+        self.warmup_tokens: int = 8
 
         lib = getattr(brasa_model, "lib", None)
         if lib is not None and brasa_model.device_info().get("cuda") and hasattr(lib, "md3_create"):
@@ -253,7 +253,10 @@ class Moondream3Runner:
             w2_pk.ctypes.data_as(ctypes.c_void_p),
         )
 
-    def _forward_native_token(self, token_id: int, pos: int, compute_logits: bool, temperature: float, top_p: float) -> int:
+    def _forward_native_token(
+        self, token_id: int, pos: int, compute_logits: bool, temperature: float, top_p: float,
+        recent_ids: list[int] | None = None,
+    ) -> int:
         # Fast C++-only path when experts are in VRAM/RAM; if any missing from RAM, fall back once to decode it
         if len(self._ram_experts) >= 400:
             res = self._lib.md3_forward_token_cpp(
@@ -263,7 +266,7 @@ class Moondream3Runner:
             if res >= 0:
                 if not compute_logits or temperature <= 1e-4:
                     return int(res)
-                return self._sample_np(self._logits_buf, temperature, top_p)
+                return self._sample_np(self._logits_buf, temperature, top_p, recent_ids=recent_ids)
         self._lib.md3_begin_token(self._cuda_handle, int(token_id))
         for layer in range(self.n_layers):
             is_moe = self._lib.md3_layer_route(self._cuda_handle, layer, pos, self._exp_ids_buf, self._exp_w_buf)
@@ -276,7 +279,7 @@ class Moondream3Runner:
         if temperature <= 1e-4:
             return int(self._lib.md3_finish_token(self._cuda_handle, None))
         self._lib.md3_finish_token(self._cuda_handle, self._logits_ptr)
-        return self._sample_np(self._logits_buf, temperature, top_p)
+        return self._sample_np(self._logits_buf, temperature, top_p, recent_ids=recent_ids)
 
     # ------------------------------------------------------------------
     # CPU / PyTorch Fallback
@@ -372,10 +375,20 @@ class Moondream3Runner:
         return F.linear(last_h, self._core["text_model.lm_head.linear.weight"], self._core["text_model.lm_head.linear.bias"]).squeeze(0).float()
 
     @staticmethod
-    def _sample_np(logits: np.ndarray, temperature: float, top_p: float) -> int:
+    def _sample_np(
+        logits: np.ndarray, temperature: float, top_p: float,
+        recent_ids: list[int] | None = None, rep_penalty: float = 1.12,
+    ) -> int:
         if temperature <= 1e-4:
             return int(np.argmax(logits))
-        l = logits / float(temperature)
+        if recent_ids and rep_penalty > 1.0:
+            l = logits.copy()
+            for tid in set(recent_ids):
+                if 0 <= tid < l.shape[0]:
+                    l[tid] = l[tid] / rep_penalty if l[tid] > 0 else l[tid] * rep_penalty
+            l = l / float(temperature)
+        else:
+            l = logits / float(temperature)
         l -= np.max(l)
         probs = np.exp(l)
         probs /= np.sum(probs)
@@ -393,7 +406,7 @@ class Moondream3Runner:
         self,
         messages: list[dict[str, Any]],
         max_new_tokens: int = 256,
-        temperature: float = 0.2,
+        temperature: float = 0.75,
         top_p: float = 0.9,
     ) -> Generator[str, None, None]:
         parts = []
@@ -426,7 +439,9 @@ class Moondream3Runner:
                 if delta:
                     prev_text = cur_text
                     yield delta
-                next_id = self._forward_native_token(next_id, pos, True, temperature, top_p)
+                next_id = self._forward_native_token(
+                    next_id, pos, True, temperature, top_p, recent_ids=generated[-64:],
+                )
                 pos += 1
             self._lib.md3_set_task_bonus(self._cuda_handle, 0.0)
             return

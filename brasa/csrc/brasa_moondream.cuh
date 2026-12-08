@@ -344,22 +344,23 @@ __device__ __forceinline__ void md3_dev_topk8_softmax(
     int* __restrict__ miss_flag
 ) {
     if (threadIdx.x != 0) return;
-    float vals[8];
+    float vals[8], raw_vals[8];
     int idxs[8];
-    for (int k = 0; k < 8; ++k) { vals[k] = -1e30f; idxs[k] = 0; }
+    for (int k = 0; k < 8; ++k) { vals[k] = -1e30f; raw_vals[k] = -1e30f; idxs[k] = 0; }
     for (int e = 0; e < MD3_EXPERTS; ++e) {
-        float v = logits[e] + ((bonus > 0.0f && slot_row && slot_row[e] >= 0) ? bonus : 0.0f);
+        float raw = logits[e];
+        float v = raw + ((bonus > 0.0f && slot_row && slot_row[e] >= 0) ? bonus : 0.0f);
         int min_k = 0;
         for (int k = 1; k < 8; ++k) if (vals[k] < vals[min_k]) min_k = k;
-        if (v > vals[min_k]) { vals[min_k] = v; idxs[min_k] = e; }
+        if (v > vals[min_k]) { vals[min_k] = v; raw_vals[min_k] = raw; idxs[min_k] = e; }
     }
-    float mx = vals[0];
-    for (int k = 1; k < 8; ++k) mx = fmaxf(mx, vals[k]);
+    float mx = raw_vals[0];
+    for (int k = 1; k < 8; ++k) mx = fmaxf(mx, raw_vals[k]);
     float sum = 0.0f;
-    for (int k = 0; k < 8; ++k) { vals[k] = expf(vals[k] - mx); sum += vals[k]; }
+    for (int k = 0; k < 8; ++k) { raw_vals[k] = expf(raw_vals[k] - mx); sum += raw_vals[k]; }
     for (int k = 0; k < 8; ++k) {
         top_idx[k] = idxs[k];
-        top_w[k] = vals[k] / sum;
+        top_w[k] = raw_vals[k] / sum;
         if (miss_flag && slot_row && slot_row[idxs[k]] < 0) *miss_flag = 1;
     }
 }
@@ -553,6 +554,7 @@ struct Md3Engine {
     int* d_pos;
     int* d_miss_flag;
     cudaGraphExec_t graph_greedy_exec;
+    cudaGraphExec_t graph_logits_exec;
 
     // Host RAM expert cache (0 disk reads once decoded!)
     void* ram_w1_s[MD3_LAYERS][MD3_EXPERTS];
@@ -791,19 +793,15 @@ EXPORT int md3_layer_route(
 EXPORT void md3_layer_moe_finish(void* handle, int layer, const int* exp_ids, const float* weights) {
     Md3Engine* e = (Md3Engine*)handle;
     cudaStream_t st = e->stream;
-    md3_k_add_res<<<MD3_DIM / 256, 256, 0, st>>>(e->d_x, e->d_attn_proj, nullptr, 0.0f, MD3_DIM);
-
     for (int k = 0; k < MD3_TOPK; ++k) {
         int slot = e->slot_map[layer][exp_ids[k]];
-        if (slot < 0 || slot >= e->max_slots) continue;
-        e->slots[slot].last_used = ++e->step_tick;
-        md3_k_quantize_q8<<<(MD3_DIM / 32 + 3) / 4, 128, 0, st>>>(e->d_ln, e->d_xq8, e->d_xsc, MD3_DIM);
-        md3_k_matvec_q4_dp4a<<<2048, 32, 0, st>>>(e->slots[slot].w1_s, e->slots[slot].w1_p, nullptr, e->d_xq8, e->d_xsc, e->d_ff_big, 2048, MD3_DIM, 0);
-        md3_k_geglu_gplus1<<<MD3_MOE_FF / 256, 256, 0, st>>>(e->d_ff_big, e->d_ff_act, MD3_MOE_FF);
-        md3_k_quantize_q8<<<(MD3_MOE_FF / 32 + 3) / 4, 128, 0, st>>>(e->d_ff_act, e->d_xq8, e->d_xsc, MD3_MOE_FF);
-        md3_k_matvec_q4_dp4a<<<MD3_DIM, 32, 0, st>>>(e->slots[slot].w2_s, e->slots[slot].w2_p, nullptr, e->d_xq8, e->d_xsc, e->d_mlp_acc, MD3_DIM, MD3_MOE_FF, 0);
-        md3_k_add_res<<<MD3_DIM / 256, 256, 0, st>>>(e->d_x, nullptr, e->d_mlp_acc, weights[k], MD3_DIM);
+        if (slot >= 0 && slot < e->max_slots) e->slots[slot].last_used = ++e->step_tick;
     }
+    const int* slot_row = e->d_slot_map + layer * MD3_EXPERTS;
+    md3_k_quantize_q8<<<(MD3_DIM / 32 + 3) / 4, 128, 0, st>>>(e->d_ln, e->d_xq8, e->d_xsc, MD3_DIM);
+    md3_k_moe_up_geglu<<<dim3(MD3_MOE_FF, MD3_TOPK), 32, 0, st>>>(e->d_slots, slot_row, e->d_top_idx, e->d_xq8, e->d_xsc, e->d_ff_act);
+    md3_k_quantize_q8<<<(MD3_TOPK * MD3_MOE_FF / 32 + 3) / 4, 128, 0, st>>>(e->d_ff_act, e->d_xq8, e->d_xsc, MD3_TOPK * MD3_MOE_FF);
+    md3_k_moe_down_add<<<MD3_DIM, 32, 0, st>>>(e->d_slots, slot_row, e->d_top_idx, e->d_top_w, e->d_xq8, e->d_xsc, e->d_attn_proj, e->d_x);
 }
 
 EXPORT void md3_begin_token(void* handle, int token_id) {
@@ -829,7 +827,7 @@ EXPORT int md3_finish_token(void* handle, float* host_logits_out) {
     return next_id;
 }
 
-static void md3_emit_fast_token(Md3Engine* e, cudaStream_t st, int compute_logits) {
+static void md3_emit_fast_token(Md3Engine* e, cudaStream_t st, int compute_logits, int do_argmax) {
     cudaMemsetAsync(e->d_miss_flag, 0, sizeof(int), st);
     md3_k_embed_q4_ptr<<<MD3_DIM / 256, 256, 0, st>>>(e->embd.d_sc, e->embd.d_pk, e->d_token_id, e->d_x, MD3_DIM);
 
@@ -870,7 +868,9 @@ static void md3_emit_fast_token(Md3Engine* e, cudaStream_t st, int compute_logit
         md3_k_layernorm<<<1, 256, 0, st>>>(e->d_x, e->lm_ln_w, e->lm_ln_b, e->d_ln, MD3_DIM);
         md3_k_quantize_q8<<<(MD3_DIM / 32 + 3) / 4, 128, 0, st>>>(e->d_ln, e->d_xq8, e->d_xsc, MD3_DIM);
         md3_k_matvec_q4_dp4a<<<MD3_VOCAB, 32, 0, st>>>(e->lm_head.d_sc, e->lm_head.d_pk, e->lm_head.d_bias, e->d_xq8, e->d_xsc, e->d_logits, MD3_VOCAB, MD3_DIM, 0);
-        md3_k_argmax<<<1, 256, 0, st>>>(e->d_logits, e->d_argmax, MD3_VOCAB);
+        if (do_argmax) {
+            md3_k_argmax<<<1, 256, 0, st>>>(e->d_logits, e->d_argmax, MD3_VOCAB);
+        }
     }
 }
 
@@ -880,35 +880,51 @@ EXPORT int md3_forward_token_cpp(void* handle, int token_id, int pos, int comput
     Md3Engine* e = (Md3Engine*)handle;
     cudaStream_t st = e->stream;
 
-    // 0-sync / CUDA-Graph Fast Path when experts are warm in VRAM
-    if (e->used_slots >= MD3_TOPK && !host_logits_out) {
+    // 0-sync / CUDA-Graph Fast Path when experts are warm in VRAM (supports both greedy and temperature sampling!)
+    if (e->used_slots >= MD3_TOPK) {
         cudaMemcpyAsync(e->d_token_id, &token_id, sizeof(int), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(e->d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, st);
 
         int miss_flag = 1;
         int next_id = 0;
-        if (compute_logits) {
+        if (compute_logits && !host_logits_out) {
             if (!e->graph_greedy_exec) {
                 cudaGraph_t graph = nullptr;
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) == cudaSuccess) {
-                    md3_emit_fast_token(e, st, 1);
+                    md3_emit_fast_token(e, st, 1, 1);
                     if (cudaStreamEndCapture(st, &graph) == cudaSuccess && graph) {
                         cudaGraphInstantiate(&e->graph_greedy_exec, graph, nullptr, nullptr, 0);
                         cudaGraphDestroy(graph);
                     }
                 }
             }
-            if (e->graph_greedy_exec) {
-                cudaGraphLaunch(e->graph_greedy_exec, st);
-            } else {
-                md3_emit_fast_token(e, st, 1);
-            }
+            if (e->graph_greedy_exec) cudaGraphLaunch(e->graph_greedy_exec, st);
+            else md3_emit_fast_token(e, st, 1, 1);
+
             cudaMemcpyAsync(&next_id, e->d_argmax, sizeof(int), cudaMemcpyDeviceToHost, st);
             cudaMemcpyAsync(&miss_flag, e->d_miss_flag, sizeof(int), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
             if (miss_flag == 0) return next_id;
+        } else if (compute_logits && host_logits_out) {
+            if (!e->graph_logits_exec) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                    md3_emit_fast_token(e, st, 1, 0);
+                    if (cudaStreamEndCapture(st, &graph) == cudaSuccess && graph) {
+                        cudaGraphInstantiate(&e->graph_logits_exec, graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                }
+            }
+            if (e->graph_logits_exec) cudaGraphLaunch(e->graph_logits_exec, st);
+            else md3_emit_fast_token(e, st, 1, 0);
+
+            cudaMemcpyAsync(host_logits_out, e->d_logits, MD3_VOCAB * sizeof(float), cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(&miss_flag, e->d_miss_flag, sizeof(int), cudaMemcpyDeviceToHost, st);
+            cudaStreamSynchronize(st);
+            if (miss_flag == 0) return 0;
         } else {
-            md3_emit_fast_token(e, st, 0);
+            md3_emit_fast_token(e, st, 0, 0);
             cudaMemcpyAsync(&miss_flag, e->d_miss_flag, sizeof(int), cudaMemcpyDeviceToHost, st);
             cudaStreamSynchronize(st);
             if (miss_flag == 0) return 0;
@@ -943,6 +959,7 @@ EXPORT void md3_destroy(void* handle) {
     Md3Engine* e = (Md3Engine*)handle;
     if (!e) return;
     if (e->graph_greedy_exec) cudaGraphExecDestroy(e->graph_greedy_exec);
+    if (e->graph_logits_exec) cudaGraphExecDestroy(e->graph_logits_exec);
     cudaStreamDestroy(e->stream);
     if (e->slots) {
         for (int i = 0; i < e->max_slots; ++i) {
