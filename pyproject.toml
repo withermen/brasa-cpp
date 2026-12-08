@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "brasa-cpp"
-version = "1.4.1"
+version = "1.4.2"
 description = "Brasa-CPP: 2.3-bit BRASA-VQ (.bcp) Compression, Resident CUDA __dp4a, Streaming & OpenAI API Server"
 readme = "README.md"
 license = "MIT"

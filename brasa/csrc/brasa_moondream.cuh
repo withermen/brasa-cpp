@@ -40,6 +40,43 @@ struct Md3ExpertSlot {
 // -----------------------------------------------------------------------------
 // Kernels
 // -----------------------------------------------------------------------------
+// Vectorized 32-weight Q4_0 group dot product with Q8_0 activation
+__device__ __forceinline__ float md3_dp4a_group(
+    const uint4 w4,
+    const int4 x0,
+    const int4 x1,
+    float wsc,
+    float asc
+) {
+    int32_t dot_sum = 0, x_sum = 0;
+    const uint32_t u[4] = { w4.x, w4.y, w4.z, w4.w };
+    const int32_t xv[8] = { x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w };
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        uint32_t lo = u[i];
+        uint32_t hi = lo >> 16;
+        int32_t wp0 = (int32_t)((lo & 0x000Fu) | ((lo & 0x00F0u) << 4) | ((lo & 0x0F00u) << 8) | ((lo & 0xF000u) << 12));
+        int32_t wp1 = (int32_t)((hi & 0x000Fu) | ((hi & 0x00F0u) << 4) | ((hi & 0x0F00u) << 8) | ((hi & 0xF000u) << 12));
+        dot_sum = __dp4a(wp0, xv[2 * i], dot_sum);
+        dot_sum = __dp4a(wp1, xv[2 * i + 1], dot_sum);
+        x_sum = __dp4a(0x01010101, xv[2 * i], x_sum);
+        x_sum = __dp4a(0x01010101, xv[2 * i + 1], x_sum);
+    }
+    return (float)(dot_sum - 8 * x_sum) * (wsc * asc);
+}
+
+__global__ void md3_k_embed_q4_ptr(const half* w_sc, const uint8_t* w_pk, const int* d_token_id, float* out, int dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    int token_id = *d_token_id;
+    int elem = token_id * dim + i;
+    int g = elem >> 5;
+    float sc = __half2float(w_sc[g]);
+    uint8_t b = w_pk[elem >> 1];
+    int q = (elem & 1) ? ((b >> 4) & 0x0F) : (b & 0x0F);
+    out[i] = (float)(q - 8) * sc;
+}
+
 __global__ void md3_k_embed_q4(const half* w_sc, const uint8_t* w_pk, int token_id, float* out, int dim) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) return;
@@ -130,20 +167,10 @@ __global__ void md3_k_matvec_q4_dp4a(
     for (int g = lane; g < n_groups; g += 32) {
         float wsc = __half2float(w_sc[row_g + g]);
         float asc = x_sc[g];
-        int p_off = row_p + (g << 4);
-        int x_off = g << 5;
-        int32_t dot_sum = 0, x_sum = 0;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            uint8_t b0 = w_pk[p_off + 2 * i];
-            uint8_t b1 = w_pk[p_off + 2 * i + 1];
-            int32_t wp = ((int32_t)(b0 & 0x0F)) | (((int32_t)((b0 >> 4) & 0x0F)) << 8) |
-                         (((int32_t)(b1 & 0x0F)) << 16) | (((int32_t)((b1 >> 4) & 0x0F)) << 24);
-            int32_t xp = *reinterpret_cast<const int32_t*>(x_q8 + x_off + 4 * i);
-            dot_sum = __dp4a(wp, xp, dot_sum);
-            x_sum = __dp4a(0x01010101, xp, x_sum);
-        }
-        acc += (float)(dot_sum - 8 * x_sum) * (wsc * asc);
+        const uint4 w4 = *reinterpret_cast<const uint4*>(w_pk + row_p + (g << 4));
+        const int4 x0 = *reinterpret_cast<const int4*>(x_q8 + (g << 5));
+        const int4 x1 = *reinterpret_cast<const int4*>(x_q8 + (g << 5) + 16);
+        acc += md3_dp4a_group(w4, x0, x1, wsc, asc);
     }
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffff, acc, off);
     if (lane == 0) {
@@ -163,17 +190,17 @@ __global__ void md3_k_gelu_exact(const float* __restrict__ in, float* __restrict
     out[i] = 0.5f * x * (1.0f + erff(x * 0.70710678f));
 }
 
-__global__ void md3_k_tau_rope_kv(
-    const float* __restrict__ qkv,       // [6144]
-    const float* __restrict__ tok_q_raw, // [32]
-    const float* __restrict__ tok_v_raw, // [32]
-    const half* __restrict__ tau_alpha,  // [32]
+__device__ __forceinline__ void md3_dev_tau_rope_kv(
+    const float* __restrict__ qkv,
+    const float* __restrict__ tok_q_raw,
+    const float* __restrict__ tok_v_raw,
+    const half* __restrict__ tau_alpha,
     int pos,
     int max_seq,
     int layer,
-    half* __restrict__ k_cache,          // [24, 32, max_seq, 64]
+    half* __restrict__ k_cache,
     half* __restrict__ v_cache,
-    float* __restrict__ q_out            // [32 * 64]
+    float* __restrict__ q_out
 ) {
     int h = blockIdx.x;
     int d = threadIdx.x; // 0..63
@@ -190,7 +217,6 @@ __global__ void md3_k_tau_rope_kv(
     float kv = qkv[2048 + h * MD3_HDIM + d];
     float vv = qkv[4096 + h * MD3_HDIM + d] * tau_v;
 
-    // RoPE on first 32 dims (d < 32), pairs (r=d, i=d+16) -> interleaved output [2*i, 2*i+1]
     __shared__ float sq[32], sk[32];
     if (d < 32) {
         sq[d] = qv;
@@ -214,7 +240,37 @@ __global__ void md3_k_tau_rope_kv(
     v_cache[cache_idx] = __float2half(vv);
 }
 
-__global__ void md3_k_attn(
+__global__ void md3_k_tau_rope_kv(
+    const float* __restrict__ qkv,
+    const float* __restrict__ tok_q_raw,
+    const float* __restrict__ tok_v_raw,
+    const half* __restrict__ tau_alpha,
+    int pos,
+    int max_seq,
+    int layer,
+    half* __restrict__ k_cache,
+    half* __restrict__ v_cache,
+    float* __restrict__ q_out
+) {
+    md3_dev_tau_rope_kv(qkv, tok_q_raw, tok_v_raw, tau_alpha, pos, max_seq, layer, k_cache, v_cache, q_out);
+}
+
+__global__ void md3_k_tau_rope_kv_ptr(
+    const float* __restrict__ qkv,
+    const float* __restrict__ tok_q_raw,
+    const float* __restrict__ tok_v_raw,
+    const half* __restrict__ tau_alpha,
+    const int* __restrict__ d_pos,
+    int max_seq,
+    int layer,
+    half* __restrict__ k_cache,
+    half* __restrict__ v_cache,
+    float* __restrict__ q_out
+) {
+    md3_dev_tau_rope_kv(qkv, tok_q_raw, tok_v_raw, tau_alpha, *d_pos, max_seq, layer, k_cache, v_cache, q_out);
+}
+
+__device__ __forceinline__ void md3_dev_attn(
     const float* __restrict__ q,
     const half* __restrict__ k_cache,
     const half* __restrict__ v_cache,
@@ -236,14 +292,13 @@ __global__ void md3_k_attn(
     for (int t = 0; t <= pos; ++t) {
         float kd = __half2float(k_cache[base + (size_t)t * MD3_HDIM + d]);
         float dot = qd * kd;
-        // Warp-reduce across 32? Wait: blockDim.x == 64 (2 warps)
         __shared__ float s_part[2];
         int lane = d & 31;
         int warp = d >> 5;
         for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, off);
         if (lane == 0) s_part[warp] = dot;
         __syncthreads();
-        float score = (s_part[0] + s_part[1]) * 0.125f; // 1/sqrt(64)
+        float score = (s_part[0] + s_part[1]) * 0.125f;
         float vd = __half2float(v_cache[base + (size_t)t * MD3_HDIM + d]);
 
         float m_new = fmaxf(m_max, score);
@@ -256,12 +311,37 @@ __global__ void md3_k_attn(
     out[h * MD3_HDIM + d] = acc / fmaxf(l_sum, 1e-9f);
 }
 
-__global__ void md3_k_topk8_softmax(
+__global__ void md3_k_attn(
+    const float* __restrict__ q,
+    const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache,
+    int pos,
+    int max_seq,
+    int layer,
+    float* __restrict__ out
+) {
+    md3_dev_attn(q, k_cache, v_cache, pos, max_seq, layer, out);
+}
+
+__global__ void md3_k_attn_ptr(
+    const float* __restrict__ q,
+    const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache,
+    const int* __restrict__ d_pos,
+    int max_seq,
+    int layer,
+    float* __restrict__ out
+) {
+    md3_dev_attn(q, k_cache, v_cache, *d_pos, max_seq, layer, out);
+}
+
+__device__ __forceinline__ void md3_dev_topk8_softmax(
     const float* __restrict__ logits,
     const int* __restrict__ slot_row,
     float bonus,
     int* __restrict__ top_idx,
-    float* __restrict__ top_w
+    float* __restrict__ top_w,
+    int* __restrict__ miss_flag
 ) {
     if (threadIdx.x != 0) return;
     float vals[8];
@@ -277,7 +357,122 @@ __global__ void md3_k_topk8_softmax(
     for (int k = 1; k < 8; ++k) mx = fmaxf(mx, vals[k]);
     float sum = 0.0f;
     for (int k = 0; k < 8; ++k) { vals[k] = expf(vals[k] - mx); sum += vals[k]; }
-    for (int k = 0; k < 8; ++k) { top_idx[k] = idxs[k]; top_w[k] = vals[k] / sum; }
+    for (int k = 0; k < 8; ++k) {
+        top_idx[k] = idxs[k];
+        top_w[k] = vals[k] / sum;
+        if (miss_flag && slot_row && slot_row[idxs[k]] < 0) *miss_flag = 1;
+    }
+}
+
+__global__ void md3_k_topk8_softmax(
+    const float* __restrict__ logits,
+    const int* __restrict__ slot_row,
+    float bonus,
+    int* __restrict__ top_idx,
+    float* __restrict__ top_w
+) {
+    md3_dev_topk8_softmax(logits, slot_row, bonus, top_idx, top_w, nullptr);
+}
+
+__global__ void md3_k_topk8_softmax_ptr(
+    const float* __restrict__ logits,
+    const int* __restrict__ slot_row,
+    const float* __restrict__ d_bonus,
+    int* __restrict__ top_idx,
+    float* __restrict__ top_w,
+    int* __restrict__ miss_flag
+) {
+    md3_dev_topk8_softmax(logits, slot_row, *d_bonus, top_idx, top_w, miss_flag);
+}
+
+__global__ void md3_k_moe_up_geglu(
+    const Md3ExpertSlot* __restrict__ slots,
+    const int* __restrict__ slot_row,
+    const int* __restrict__ top_idx,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_sc,
+    float* __restrict__ ff_act
+) {
+    int row = blockIdx.x;   // 0..1023
+    int k = blockIdx.y;     // 0..7
+    int lane = threadIdx.x & 31;
+    if (row >= MD3_MOE_FF || k >= MD3_TOPK) return;
+
+    int ex = top_idx[k];
+    int slot = slot_row[ex];
+    if (slot < 0) {
+        if (lane == 0) ff_act[k * MD3_MOE_FF + row] = 0.0f;
+        return;
+    }
+
+    const half* w1_s = slots[slot].w1_s;
+    const uint8_t* w1_p = slots[slot].w1_p;
+    const int n_groups = MD3_DIM >> 5; // 64
+    int r0 = row;
+    int r1 = row + MD3_MOE_FF;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int g = lane; g < n_groups; g += 32) {
+        float asc = x_sc[g];
+        const int4 x0 = *reinterpret_cast<const int4*>(x_q8 + (g << 5));
+        const int4 x1 = *reinterpret_cast<const int4*>(x_q8 + (g << 5) + 16);
+
+        float wsc0 = __half2float(w1_s[r0 * n_groups + g]);
+        const uint4 w4_0 = *reinterpret_cast<const uint4*>(w1_p + ((r0 * MD3_DIM) >> 1) + (g << 4));
+        acc0 += md3_dp4a_group(w4_0, x0, x1, wsc0, asc);
+
+        float wsc1 = __half2float(w1_s[r1 * n_groups + g]);
+        const uint4 w4_1 = *reinterpret_cast<const uint4*>(w1_p + ((r1 * MD3_DIM) >> 1) + (g << 4));
+        acc1 += md3_dp4a_group(w4_1, x0, x1, wsc1, asc);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffff, acc0, off);
+        acc1 += __shfl_xor_sync(0xffffffff, acc1, off);
+    }
+    if (lane == 0) {
+        float gelu = 0.5f * acc0 * (1.0f + erff(acc0 * 0.70710678f));
+        ff_act[k * MD3_MOE_FF + row] = gelu * (acc1 + 1.0f);
+    }
+}
+
+__global__ void md3_k_moe_down_add(
+    const Md3ExpertSlot* __restrict__ slots,
+    const int* __restrict__ slot_row,
+    const int* __restrict__ top_idx,
+    const float* __restrict__ top_w,
+    const int8_t* __restrict__ act_q8,
+    const float* __restrict__ act_sc,
+    const float* __restrict__ attn_proj,
+    float* __restrict__ d_x
+) {
+    int row = blockIdx.x; // 0..2047
+    int lane = threadIdx.x & 31;
+    if (row >= MD3_DIM) return;
+
+    const int n_groups = MD3_MOE_FF >> 5; // 32
+    int row_g = row * n_groups;
+    int row_p = (row * MD3_MOE_FF) >> 1;
+
+    float total = 0.0f;
+    for (int k = 0; k < MD3_TOPK; ++k) {
+        int ex = top_idx[k];
+        int slot = slot_row[ex];
+        if (slot < 0) continue;
+
+        float wsc = __half2float(slots[slot].w2_s[row_g + lane]);
+        const uint4 w4 = *reinterpret_cast<const uint4*>(slots[slot].w2_p + row_p + (lane << 4));
+        int x_base = k * MD3_MOE_FF + (lane << 5);
+        float asc = act_sc[k * n_groups + lane];
+        const int4 x0 = *reinterpret_cast<const int4*>(act_q8 + x_base);
+        const int4 x1 = *reinterpret_cast<const int4*>(act_q8 + x_base + 16);
+        total += top_w[k] * md3_dp4a_group(w4, x0, x1, wsc, asc);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        total += __shfl_xor_sync(0xffffffff, total, off);
+    }
+    if (lane == 0) {
+        d_x[row] += attn_proj[row] + total;
+    }
 }
 
 __global__ void md3_k_geglu_gplus1(const float* __restrict__ in, float* __restrict__ out, int ff) {
@@ -349,9 +544,15 @@ struct Md3Engine {
 
     // Expert LRU in VRAM (layer 4..23, 0..63)
     Md3ExpertSlot* slots;
+    Md3ExpertSlot* d_slots;                // GPU mirror [max_slots]
     int slot_map[MD3_LAYERS][MD3_EXPERTS]; // -1 if not in VRAM
     int* d_slot_map;                       // GPU mirror [MD3_LAYERS * MD3_EXPERTS]
     float task_bonus;
+    float* d_task_bonus;
+    int* d_token_id;
+    int* d_pos;
+    int* d_miss_flag;
+    cudaGraphExec_t graph_greedy_exec;
 
     // Host RAM expert cache (0 disk reads once decoded!)
     void* ram_w1_s[MD3_LAYERS][MD3_EXPERTS];
@@ -410,6 +611,12 @@ EXPORT void* md3_create(int max_seq, int max_slots) {
     cudaMalloc(&e->d_argmax, sizeof(int));
     cudaMalloc(&e->d_top_idx, 8 * sizeof(int));
     cudaMalloc(&e->d_top_w, 8 * sizeof(float));
+    cudaMalloc(&e->d_token_id, sizeof(int));
+    cudaMalloc(&e->d_pos, sizeof(int));
+    cudaMalloc(&e->d_task_bonus, sizeof(float));
+    cudaMalloc(&e->d_miss_flag, sizeof(int));
+    cudaMemset(e->d_task_bonus, 0, sizeof(float));
+    cudaMemset(e->d_miss_flag, 0, sizeof(int));
     cudaMalloc(&e->d_slot_map, MD3_LAYERS * MD3_EXPERTS * sizeof(int));
     cudaMemcpy(e->d_slot_map, e->slot_map, MD3_LAYERS * MD3_EXPERTS * sizeof(int), cudaMemcpyHostToDevice);
 
@@ -432,6 +639,10 @@ EXPORT void* md3_create(int max_seq, int max_slots) {
         }
         e->slots[i].layer = -1;
         e->slots[i].exp_id = -1;
+    }
+    if (e->max_slots > 0) {
+        cudaMalloc(&e->d_slots, e->max_slots * sizeof(Md3ExpertSlot));
+        cudaMemcpy(e->d_slots, e->slots, e->max_slots * sizeof(Md3ExpertSlot), cudaMemcpyHostToDevice);
     }
     return e;
 }
@@ -514,7 +725,10 @@ EXPORT int md3_upload_expert_q4(
 
 EXPORT void md3_set_task_bonus(void* handle, float bonus) {
     Md3Engine* e = (Md3Engine*)handle;
-    if (e) e->task_bonus = bonus;
+    if (e) {
+        e->task_bonus = bonus;
+        cudaMemcpyAsync(e->d_task_bonus, &e->task_bonus, sizeof(float), cudaMemcpyHostToDevice, e->stream);
+    }
 }
 
 EXPORT void md3_register_ram_expert(
@@ -615,11 +829,93 @@ EXPORT int md3_finish_token(void* handle, float* host_logits_out) {
     return next_id;
 }
 
+static void md3_emit_fast_token(Md3Engine* e, cudaStream_t st, int compute_logits) {
+    cudaMemsetAsync(e->d_miss_flag, 0, sizeof(int), st);
+    md3_k_embed_q4_ptr<<<MD3_DIM / 256, 256, 0, st>>>(e->embd.d_sc, e->embd.d_pk, e->d_token_id, e->d_x, MD3_DIM);
+
+    for (int layer = 0; layer < MD3_LAYERS; ++layer) {
+        Md3Layer* L = &e->layers[layer];
+        md3_k_layernorm<<<1, 256, 0, st>>>(e->d_x, L->ln_w, L->ln_b, e->d_ln, MD3_DIM);
+        md3_k_quantize_q8<<<(MD3_DIM / 32 + 3) / 4, 128, 0, st>>>(e->d_ln, e->d_xq8, e->d_xsc, MD3_DIM);
+
+        md3_k_matvec_q4_dp4a<<<6144, 32, 0, st>>>(L->wqkv.d_sc, L->wqkv.d_pk, L->wqkv.d_bias, e->d_xq8, e->d_xsc, e->d_qkv, 6144, MD3_DIM, 0);
+        md3_k_gelu_exact<<<(6144 + 255) / 256, 256, 0, st>>>(e->d_qkv, e->d_tok_feat, 6144);
+        md3_k_quantize_q8<<<(6144 / 32 + 3) / 4, 128, 0, st>>>(e->d_tok_feat, e->d_xq8, e->d_xsc, 6144);
+        md3_k_matvec_q4_dp4a<<<MD3_HEADS, 32, 0, st>>>(L->tau_wq.d_sc, L->tau_wq.d_pk, nullptr, e->d_xq8, e->d_xsc, e->d_tq, MD3_HEADS, 6144, 0);
+        md3_k_matvec_q4_dp4a<<<MD3_HEADS, 32, 0, st>>>(L->tau_wv.d_sc, L->tau_wv.d_pk, nullptr, e->d_xq8, e->d_xsc, e->d_tv, MD3_HEADS, 6144, 0);
+
+        md3_k_tau_rope_kv_ptr<<<MD3_HEADS, MD3_HDIM, 0, st>>>(e->d_qkv, e->d_tq, e->d_tv, L->tau_alpha, e->d_pos, e->max_seq, layer, e->d_k_cache, e->d_v_cache, e->d_q);
+        md3_k_attn_ptr<<<MD3_HEADS, MD3_HDIM, 0, st>>>(e->d_q, e->d_k_cache, e->d_v_cache, e->d_pos, e->max_seq, layer, e->d_attn_out);
+
+        md3_k_quantize_q8<<<(MD3_DIM / 32 + 3) / 4, 128, 0, st>>>(e->d_attn_out, e->d_xq8, e->d_xsc, MD3_DIM);
+        md3_k_matvec_q4_dp4a<<<MD3_DIM, 32, 0, st>>>(L->out_proj.d_sc, L->out_proj.d_pk, L->out_proj.d_bias, e->d_xq8, e->d_xsc, e->d_attn_proj, MD3_DIM, MD3_DIM, 0);
+
+        md3_k_quantize_q8<<<(MD3_DIM / 32 + 3) / 4, 128, 0, st>>>(e->d_ln, e->d_xq8, e->d_xsc, MD3_DIM);
+        if (layer < MD3_MOE_START) {
+            md3_k_matvec_q4_dp4a<<<MD3_DENSE_FF, 32, 0, st>>>(L->fc1.d_sc, L->fc1.d_pk, L->fc1.d_bias, e->d_xq8, e->d_xsc, e->d_ff_big, MD3_DENSE_FF, MD3_DIM, 1);
+            md3_k_quantize_q8<<<(MD3_DENSE_FF / 32 + 3) / 4, 128, 0, st>>>(e->d_ff_big, e->d_xq8, e->d_xsc, MD3_DENSE_FF);
+            md3_k_matvec_q4_dp4a<<<MD3_DIM, 32, 0, st>>>(L->fc2.d_sc, L->fc2.d_pk, L->fc2.d_bias, e->d_xq8, e->d_xsc, e->d_mlp_acc, MD3_DIM, MD3_DENSE_FF, 0);
+            md3_k_add_res<<<MD3_DIM / 256, 256, 0, st>>>(e->d_x, e->d_attn_proj, e->d_mlp_acc, 1.0f, MD3_DIM);
+        } else {
+            const int* slot_row = e->d_slot_map + layer * MD3_EXPERTS;
+            md3_k_matvec_q4_dp4a<<<MD3_EXPERTS, 32, 0, st>>>(L->gate.d_sc, L->gate.d_pk, L->gate.d_bias, e->d_xq8, e->d_xsc, e->d_gate_logits, MD3_EXPERTS, MD3_DIM, 0);
+            md3_k_topk8_softmax_ptr<<<1, 1, 0, st>>>(e->d_gate_logits, slot_row, e->d_task_bonus, e->d_top_idx, e->d_top_w, e->d_miss_flag);
+            md3_k_moe_up_geglu<<<dim3(MD3_MOE_FF, MD3_TOPK), 32, 0, st>>>(e->d_slots, slot_row, e->d_top_idx, e->d_xq8, e->d_xsc, e->d_ff_act);
+            md3_k_quantize_q8<<<(MD3_TOPK * MD3_MOE_FF / 32 + 3) / 4, 128, 0, st>>>(e->d_ff_act, e->d_xq8, e->d_xsc, MD3_TOPK * MD3_MOE_FF);
+            md3_k_moe_down_add<<<MD3_DIM, 32, 0, st>>>(e->d_slots, slot_row, e->d_top_idx, e->d_top_w, e->d_xq8, e->d_xsc, e->d_attn_proj, e->d_x);
+        }
+    }
+
+    if (compute_logits) {
+        md3_k_layernorm<<<1, 256, 0, st>>>(e->d_x, e->lm_ln_w, e->lm_ln_b, e->d_ln, MD3_DIM);
+        md3_k_quantize_q8<<<(MD3_DIM / 32 + 3) / 4, 128, 0, st>>>(e->d_ln, e->d_xq8, e->d_xsc, MD3_DIM);
+        md3_k_matvec_q4_dp4a<<<MD3_VOCAB, 32, 0, st>>>(e->lm_head.d_sc, e->lm_head.d_pk, e->lm_head.d_bias, e->d_xq8, e->d_xsc, e->d_logits, MD3_VOCAB, MD3_DIM, 0);
+        md3_k_argmax<<<1, 256, 0, st>>>(e->d_logits, e->d_argmax, MD3_VOCAB);
+    }
+}
+
 // Fast C++-only full token forward when experts are in VRAM or RAM!
 // Returns next_id (>=0) if completed in C++, or -(layer * 64 + exp_id + 1) if an expert is missing from RAM.
 EXPORT int md3_forward_token_cpp(void* handle, int token_id, int pos, int compute_logits, float* host_logits_out) {
     Md3Engine* e = (Md3Engine*)handle;
     cudaStream_t st = e->stream;
+
+    // 0-sync / CUDA-Graph Fast Path when experts are warm in VRAM
+    if (e->used_slots >= MD3_TOPK && !host_logits_out) {
+        cudaMemcpyAsync(e->d_token_id, &token_id, sizeof(int), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(e->d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, st);
+
+        int miss_flag = 1;
+        int next_id = 0;
+        if (compute_logits) {
+            if (!e->graph_greedy_exec) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                    md3_emit_fast_token(e, st, 1);
+                    if (cudaStreamEndCapture(st, &graph) == cudaSuccess && graph) {
+                        cudaGraphInstantiate(&e->graph_greedy_exec, graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
+                    }
+                }
+            }
+            if (e->graph_greedy_exec) {
+                cudaGraphLaunch(e->graph_greedy_exec, st);
+            } else {
+                md3_emit_fast_token(e, st, 1);
+            }
+            cudaMemcpyAsync(&next_id, e->d_argmax, sizeof(int), cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(&miss_flag, e->d_miss_flag, sizeof(int), cudaMemcpyDeviceToHost, st);
+            cudaStreamSynchronize(st);
+            if (miss_flag == 0) return next_id;
+        } else {
+            md3_emit_fast_token(e, st, 0);
+            cudaMemcpyAsync(&miss_flag, e->d_miss_flag, sizeof(int), cudaMemcpyDeviceToHost, st);
+            cudaStreamSynchronize(st);
+            if (miss_flag == 0) return 0;
+        }
+    }
+
+    // Slow / Cold-Miss Fallback Path (uploads missing experts from RAM or requests from Python)
     md3_k_embed_q4<<<MD3_DIM / 256, 256, 0, st>>>(e->embd.d_sc, e->embd.d_pk, token_id, e->d_x, MD3_DIM);
 
     int exp_ids[8];
@@ -646,6 +942,7 @@ EXPORT int md3_forward_token_cpp(void* handle, int token_id, int pos, int comput
 EXPORT void md3_destroy(void* handle) {
     Md3Engine* e = (Md3Engine*)handle;
     if (!e) return;
+    if (e->graph_greedy_exec) cudaGraphExecDestroy(e->graph_greedy_exec);
     cudaStreamDestroy(e->stream);
     if (e->slots) {
         for (int i = 0; i < e->max_slots; ++i) {
@@ -661,6 +958,8 @@ EXPORT void md3_destroy(void* handle) {
     cudaFree(e->d_ff_big); cudaFree(e->d_ff_act); cudaFree(e->d_mlp_acc); cudaFree(e->d_gate_logits);
     cudaFree(e->d_logits); cudaFree(e->d_xq8); cudaFree(e->d_xsc); cudaFree(e->d_argmax);
     cudaFree(e->d_top_idx); cudaFree(e->d_top_w); cudaFree(e->d_slot_map); cudaFree(e->d_k_cache); cudaFree(e->d_v_cache);
+    if (e->d_slots) cudaFree(e->d_slots);
+    cudaFree(e->d_token_id); cudaFree(e->d_pos); cudaFree(e->d_task_bonus); cudaFree(e->d_miss_flag);
     for (int l = 0; l < MD3_LAYERS; ++l) {
         for (int ex = 0; ex < MD3_EXPERTS; ++ex) {
             if (e->ram_w1_s[l][ex]) free(e->ram_w1_s[l][ex]);

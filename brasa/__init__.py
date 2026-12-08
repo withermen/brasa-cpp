@@ -6,7 +6,7 @@ from .engine import BrasaModel, load
 from .quantize import compress_model, split_bcp_repo, stream_convert_and_push, tensor_group
 from .server import create_server, serve
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 __all__ = [
     "BrasaModel",
     "BcpReader",

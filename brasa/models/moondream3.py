@@ -90,7 +90,7 @@ class Moondream3Runner:
         self._cb_gpu: dict[str, torch.Tensor] = {}
         self._h64_gpu = None
         self.task_bonus: float = 20.0
-        self.warmup_tokens: int = 12
+        self.warmup_tokens: int = 2
 
         lib = getattr(brasa_model, "lib", None)
         if lib is not None and brasa_model.device_info().get("cuda") and hasattr(lib, "md3_create"):
