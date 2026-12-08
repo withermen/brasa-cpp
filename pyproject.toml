@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "brasa-cpp"
-version = "1.4.0"
+version = "1.4.1"
 description = "Brasa-CPP: 2.3-bit BRASA-VQ (.bcp) Compression, Resident CUDA __dp4a, Streaming & OpenAI API Server"
 readme = "README.md"
 license = "MIT"
@@ -38,4 +38,4 @@ where = ["."]
 include = ["brasa*"]
 
 [tool.setuptools.package-data]
-brasa = ["*.dll", "*.so", "csrc/*.cu"]
+brasa = ["*.dll", "*.so", "csrc/*.cu", "csrc/*.cuh"]
