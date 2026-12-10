@@ -80,17 +80,24 @@ def _make_handler(model: Any, model_name: str, lock: threading.Lock):
             max_tokens = int(req.get("max_tokens", 512))
             temperature = float(req.get("temperature", 0.7))
             top_p = float(req.get("top_p", 0.9))
+            reasoning_effort = str(req.get("reasoning_effort", "off"))
             cid = f"brasa-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
 
             if is_chat:
                 messages = req.get("messages", [{"role": "user", "content": ""}])
-                gen_fn = lambda: model.chat_stream(messages, max_new_tokens=max_tokens, temperature=temperature, top_p=top_p)
+                gen_fn = lambda: model.chat_stream(
+                    messages, max_new_tokens=max_tokens, temperature=temperature,
+                    top_p=top_p, reasoning_effort=reasoning_effort,
+                )
             else:
                 prompt = req.get("prompt", "")
                 if isinstance(prompt, list):
                     prompt = prompt[0] if prompt else ""
-                gen_fn = lambda: model.generate_stream(prompt, max_new_tokens=max_tokens, temperature=temperature, top_p=top_p)
+                gen_fn = lambda: model.generate_stream(
+                    prompt, max_new_tokens=max_tokens, temperature=temperature,
+                    top_p=top_p, reasoning_effort=reasoning_effort,
+                )
 
             if stream:
                 self.send_response(200)

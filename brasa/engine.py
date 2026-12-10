@@ -319,6 +319,9 @@ class BrasaModel:
             if any(k.startswith("text_model.transformer.h.") for k in keys) and any(k.endswith(".tau_alpha") for k in keys):
                 from .models.moondream3 import Moondream3Runner
                 self._runner = Moondream3Runner(self)
+            elif any("linear_attn.in_proj_qkv" in k for k in keys):
+                from .models.qwen4_moe import Qwen4MoeRunner
+                self._runner = Qwen4MoeRunner(self)
         return self._runner
 
     def chat_stream(
@@ -327,15 +330,28 @@ class BrasaModel:
         max_new_tokens: int = 512,
         temperature: float = 0.2,
         top_p: float = 0.9,
+        reasoning_effort: str = "off",
     ) -> Generator[str, None, None]:
         """Stream real generated tokens from the .bcp model."""
         if hasattr(self, "_custom_chat_stream") and callable(self._custom_chat_stream):
-            yield from self._custom_chat_stream(messages, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p)
+            yield from self._custom_chat_stream(
+                messages, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p
+            )
             return
 
         runner = self._ensure_runner()
         if runner is not None:
-            yield from runner.chat_stream(messages, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p)
+            import inspect
+            sig = inspect.signature(runner.chat_stream)
+            if "reasoning_effort" in sig.parameters:
+                yield from runner.chat_stream(
+                    messages, max_new_tokens=max_new_tokens, temperature=temperature,
+                    top_p=top_p, reasoning_effort=reasoning_effort,
+                )
+            else:
+                yield from runner.chat_stream(
+                    messages, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p
+                )
             return
 
         raise NotImplementedError("No inference runner registered for this .bcp model architecture.")
@@ -346,6 +362,7 @@ class BrasaModel:
         max_new_tokens: int = 512,
         temperature: float = 0.7,
         top_p: float = 0.9,
+        reasoning_effort: str = "off",
     ) -> Generator[str, None, None]:
         """Stream completion chunks for a raw text prompt."""
         yield from self.chat_stream(
@@ -353,6 +370,7 @@ class BrasaModel:
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             top_p=top_p,
+            reasoning_effort=reasoning_effort,
         )
 
     def close(self) -> None:
