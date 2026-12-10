@@ -279,6 +279,7 @@ class BcpReader:
 
         self.is_sharded = False
         self._f = open(self.path, "rb")
+        self._mm = None
         magic = self._f.read(len(BCP_MAGIC))
         if magic != BCP_MAGIC:
             self._f.close()
@@ -305,7 +306,39 @@ class BcpReader:
         self._f.seek(info["offset"])
         return self._f.read(info["nbytes"])
 
+    def read_q4_g32_rows_ssd(self, name: str, row_indices: list[int]) -> "np.ndarray":
+        """Read specific rows of a Q4_G32 2D tensor directly from SSD via mmap (0 RAM/VRAM preload)."""
+        import mmap
+        import numpy as np
+        if self.is_sharded:
+            return self._shard_readers[self.weight_map[name]].read_q4_g32_rows_ssd(name, row_indices)
+        info = self.tensors[name]
+        rows, dim = int(info["shape"][0]), int(info["shape"][1])
+        assert self._f is not None and info["dtype"] == "Q4_G32"
+        if self._mm is None:
+            self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+        mm = self._mm
+        g_row = dim // 32
+        sc_bytes = g_row * 2
+        pk_bytes = dim // 2
+        sc_base = info["offset"]
+        pk_base = info["offset"] + rows * sc_bytes
+
+        out = np.empty((len(row_indices), dim), dtype=np.float32)
+        for i, r in enumerate(row_indices):
+            ri = int(r)
+            sc = np.frombuffer(mm[sc_base + ri * sc_bytes : sc_base + (ri + 1) * sc_bytes], dtype=np.float16).astype(np.float32)[:, None]
+            pk = np.frombuffer(mm[pk_base + ri * pk_bytes : pk_base + (ri + 1) * pk_bytes], dtype=np.uint8)
+            q = np.empty(dim, dtype=np.float32)
+            q[0::2] = (pk & 0x0F).astype(np.float32) - 8.0
+            q[1::2] = ((pk >> 4) & 0x0F).astype(np.float32) - 8.0
+            out[i] = (q.reshape(g_row, 32) * sc).reshape(dim)
+        return out
+
     def close(self) -> None:
+        if getattr(self, "_mm", None) is not None:
+            self._mm.close()
+            self._mm = None
         if getattr(self, "_f", None) and not self._f.closed:
             self._f.close()
         for sr in getattr(self, "_shard_readers", {}).values():

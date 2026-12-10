@@ -114,11 +114,22 @@ class Moondream3Runner:
         self._lib = lib
         dev_info = self.model.device_info()
         free_mb = float(dev_info.get("free_vram_mb", 3400.0))
-        # Core (~510 MB) + KV (~200 MB) + PyTorch/scratch (~500 MB) + safety margin -> ~450 Q4 expert pairs on 4 GB GPU
         if free_mb < 6000.0 and self.max_seq_len > 1024:
             self.max_seq_len = 1024
-        usable_mb = max(256.0, free_mb - 1550.0)
-        max_slots = max(64, min(640, int(usable_mb / 3.6)))
+        budget = getattr(self.model, "budget", None)
+        if budget is not None:
+            vram_slots, ram_slots = budget.compute_expert_slots(
+                core_vram_gb=0.65,
+                kv_reserve_gb=0.25,
+                expert_vram_bytes=3_710_976,
+                free_vram_mb=max(512.0, free_mb - 650.0),
+            )
+            max_slots = max(64, min(640, vram_slots))
+            self._max_ram_experts = ram_slots
+        else:
+            usable_mb = max(256.0, free_mb - 1550.0)
+            max_slots = max(64, min(640, int(usable_mb / 3.6)))
+            self._max_ram_experts = 1280
         self.max_cached_experts = max_slots
         self._cuda_handle = lib.md3_create(self.max_seq_len, max_slots)
 

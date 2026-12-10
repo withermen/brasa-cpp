@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generator
 
@@ -148,11 +149,45 @@ def load_cuda_backend() -> ctypes.CDLL | None:
     return lib
 
 
+@dataclass
+class BrasaResourceBudget:
+    """Automatic VRAM & RAM resource limiter/optimizer (default: 4 GB VRAM + 8 GB RAM, N-Grams on SSD)."""
+
+    max_vram_gb: float = 4.0
+    max_ram_gb: float = 8.0
+    ngram_ssd: bool = True
+
+    def compute_expert_slots(
+        self,
+        core_vram_gb: float,
+        kv_reserve_gb: float,
+        expert_vram_bytes: int,
+        expert_ram_bytes: int | None = None,
+        free_vram_mb: float | None = None,
+    ) -> tuple[int, int]:
+        vram_cap_gb = self.max_vram_gb
+        if free_vram_mb is not None and free_vram_mb > 0:
+            vram_cap_gb = min(vram_cap_gb, free_vram_mb / 1024.0)
+        avail_vram_b = max(0.0, (vram_cap_gb - core_vram_gb - kv_reserve_gb) * (1024 ** 3))
+        vram_slots = max(16, int(avail_vram_b // max(expert_vram_bytes, 1)))
+        ram_b = max(0.25, self.max_ram_gb) * (1024 ** 3)
+        ram_slots = max(32, int(ram_b // max(expert_ram_bytes or expert_vram_bytes, 1)))
+        return vram_slots, ram_slots
+
+
 class BrasaModel:
     """High-speed .bcp compressed model handle with resident CUDA __dp4a cache & streaming."""
 
-    def __init__(self, bcp_path: str | Path, max_ctx_dim: int = 65536):
+    def __init__(
+        self,
+        bcp_path: str | Path,
+        max_ctx_dim: int = 65536,
+        max_vram_gb: float = 4.0,
+        max_ram_gb: float = 8.0,
+        ngram_ssd: bool = True,
+    ):
         self.bcp_path = Path(bcp_path)
+        self.budget = BrasaResourceBudget(max_vram_gb=max_vram_gb, max_ram_gb=max_ram_gb, ngram_ssd=ngram_ssd)
         self.reader = BcpReader(self.bcp_path)
         self.lib = load_cuda_backend()
         self._shared_cache: dict[str, np.ndarray] = {}
@@ -190,6 +225,11 @@ class BrasaModel:
             "num_tensors": len(self.reader.tensors),
             "dtype_counts": dtypes,
             "gpu_cached_q4": len(self._gpu_q4_cache),
+            "budget": {
+                "max_vram_gb": self.budget.max_vram_gb,
+                "max_ram_gb": self.budget.max_ram_gb,
+                "ngram_ssd": self.budget.ngram_ssd,
+            },
             "metadata": self.reader.metadata,
             "device": self.device_info(),
         }
@@ -334,7 +374,15 @@ class BrasaModel:
             pass
 
 
-def load(bcp_path_or_repo: str | Path, filename: str | None = None, include_ngram: bool = False, include_mtp: bool = False) -> Any:
+def load(
+    bcp_path_or_repo: str | Path,
+    filename: str | None = None,
+    include_ngram: bool = False,
+    include_mtp: bool = False,
+    max_vram_gb: float = 4.0,
+    max_ram_gb: float = 8.0,
+    ngram_ssd: bool = True,
+) -> Any:
     """Load a .bcp model from a local path or Hugging Face repo ID.
 
     For repos split into groups, only the core `model` group is downloaded by default;
@@ -369,4 +417,4 @@ def load(bcp_path_or_repo: str | Path, filename: str | None = None, include_ngra
                     raise FileNotFoundError(f"No .bcp file found in HF repo: {repo_id}")
                 filename = bcp_files[0]
             p = Path(hf_hub_download(repo_id=repo_id, filename=filename))
-    return BrasaModel(p)
+    return BrasaModel(p, max_vram_gb=max_vram_gb, max_ram_gb=max_ram_gb, ngram_ssd=ngram_ssd)
