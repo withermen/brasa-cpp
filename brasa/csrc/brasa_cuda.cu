@@ -15,6 +15,7 @@
 #endif
 
 #include "brasa_moondream.cuh"
+#include "brasa_qwen4.cuh"
 
 // -----------------------------------------------------------------------------
 // 1. Dequantize Q4_G32 -> float32
